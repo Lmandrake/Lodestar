@@ -324,6 +324,12 @@ def record_path(project_root: str, jsonl_path: str) -> str:
 #: What stands in for a block that named an untracked project (lib/untracked.py).
 REDACTED = "_(redacted: untracked project)_"
 
+#: First line of a record that was redacted by hand (personal turns removed on the owner's
+#: order). `write_record` never rewrites a sealed record, so the sweep, which re-renders every
+#: transcript it can see on every machine, cannot put the removed turns back.
+SEALED = "<!-- lodestar: sealed record, never re-rendered -->"
+REDACTED_PERSONAL = "_(redacted: personal matter, not this project)_"
+
 
 def redact_markdown(text: str) -> str:
     """An existing record, redacted the way `render` now writes it: every paragraph (or list
@@ -547,8 +553,12 @@ def write_record(project_root: str, jsonl_path: str, speaker: str = "Lukas",
     text = render(jsonl_path, speaker=speaker)
     try:
         with io.open(target, "r", encoding="utf-8") as handle:
-            if handle.read() == text:
-                return target, False
+            existing = handle.read()
+        if existing == text:
+            return target, False
+        if existing.startswith(SEALED):
+            # Hand-redacted by the owner's order: re-rendering would restore what was cut.
+            return target, False
     except (OSError, UnicodeDecodeError):
         pass
     if dry_run:

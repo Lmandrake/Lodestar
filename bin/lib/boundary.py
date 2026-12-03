@@ -33,6 +33,11 @@ import json
 import os
 from typing import Dict, List, Optional, Tuple
 
+try:
+    from . import paths
+except ImportError:  # pragma: no cover - direct execution from bin/
+    import paths  # type: ignore
+
 CONFIG_ENV = "LODESTAR_PRIVATE_CONFIG"
 ROOT_ENV = "LODESTAR_PRIVATE_ROOT"
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -61,7 +66,10 @@ class ConfigError(ValueError):
 
 
 def config_path() -> str:
-    return os.path.expanduser(os.environ.get(CONFIG_ENV) or DEFAULT_CONFIG)
+    override = os.environ.get(CONFIG_ENV)
+    if override:
+        return os.path.expanduser(override)
+    return os.path.join(paths.data_root(), "sync", "private-store.json")
 
 
 def load(path: Optional[str] = None) -> Dict[str, object]:

@@ -61,7 +61,7 @@ SAME slot for the same topic rather than a fresh one each time: `throwaway_slot(
 
 **Legacy ids** (`LODE-35`, `D31`, `E3b`, `B58`, anything ending `_<digits>`) stay valid forever
 and are never renamed — but are never cited bare either (owner, 2026-11-05): always with a
-plain-language title attached, `D31 (any session may close an obligation)`.
+plain-language title attached, `D31 (no tool needs the owner's words)`.
 """
 import json
 import os

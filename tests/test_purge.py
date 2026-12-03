@@ -171,7 +171,7 @@ class LocalRefusalTest(unittest.TestCase):
 
     def kinds(self, repo_id, path, declared):
         return [r.kind for r in purge.local_refusals(
-            repo_id, path, declared, dev_root=self.dev, lodestar_root=self.lodestar)]
+            repo_id, path, declared, project_root=self.dev, lodestar_root=self.lodestar)]
 
     def test_a_plain_standalone_checkout_at_the_declared_path_has_no_refusals(self):
         path = self.repo()

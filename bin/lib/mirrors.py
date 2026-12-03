@@ -93,6 +93,7 @@ LEVEL = "level"
 PUSHED = "pushed"
 RACED = "raced"
 TRANSPORT_UNKNOWN = "transport_unknown"
+CREDENTIAL_FAILED = "credential_failed"
 REFUSED = "refused"
 CONFLICT = "conflict"
 HELD = "held"
@@ -111,11 +112,16 @@ NOTE = "note"
 AMBER = "amber"
 FLAGGED = "flagged"
 
+#: Missing or rejected credentials: distinct from `refused` (a policy/repo refusal).
+_CREDENTIAL_TEXT = (
+    "could not read username", "could not read password", "terminal prompts disabled",
+    "authentication failed", "returned error: 401",
+)
+
 #: Explicit refusals (D5 `refused`). Anything else that fails is `transport_unknown`.
 _REFUSAL_TEXT = (
-    "permission denied", "authentication failed", "repository not found",
-    "could not read username", "could not read password", "terminal prompts disabled",
-    "access denied", "archived", "read-only", "returned error: 401", "returned error: 403",
+    "permission denied", "repository not found",
+    "access denied", "archived", "read-only", "returned error: 403",
     "returned error: 404", "does not appear to be a git repository", "not authorized",
 )
 
@@ -268,6 +274,8 @@ def _run(cwd: str, args: Sequence[str], clock: _Clock) -> Tuple[int, str, str]:
 
 def _classify_failure(err: str) -> str:
     lowered = err.lower()
+    if any(text in lowered for text in _CREDENTIAL_TEXT):
+        return CREDENTIAL_FAILED
     if any(text in lowered for text in _REFUSAL_TEXT):
         return REFUSED
     return TRANSPORT_UNKNOWN
@@ -628,11 +636,12 @@ def _surface(outcome: Outcome, memory: Dict[str, object], now: float) -> Outcome
             return outcome._replace(surface=AMBER,
                                     detail="mirror unverified %d h — %s" % (hours, outcome.detail))
         return outcome._replace(surface=NOTE)
-    if state == REFUSED:
+    if state in (REFUSED, CREDENTIAL_FAILED):
         today = time.strftime("%Y-%m-%d", time.localtime(now))
-        if memory.get("refused_flagged_on") == today:
+        key = "%s_flagged_on" % state
+        if memory.get(key) == today:
             return outcome._replace(surface=NOTE)
-        memory["refused_flagged_on"] = today
+        memory[key] = today
         return outcome._replace(surface=FLAGGED)
     return outcome._replace(surface=FLAGGED)  # conflict, held, configuration_error
 

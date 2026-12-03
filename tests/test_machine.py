@@ -7,6 +7,7 @@ import unittest
 
 from lib import clock, machine, mdtable
 from tests import needs_private  # noqa: E402
+from tests import deployment_tests
 
 MACHINES_FIXTURE = """# Machines
 
@@ -110,6 +111,7 @@ class TestMachineKey(EnvGuard):
         os.environ["LODESTAR_MACHINE"] = "  MT-001  "
         self.assertEqual(machine.key(), "mt-001")
 
+    @deployment_tests.this_machine_is_registered()
     def test_real_key_matches_waypoint_on_this_machine(self):
         # Guards decision D-B: if these ever disagree, the soft-lock is unreliable.
         if not os.path.exists(machine.WAYPOINT):

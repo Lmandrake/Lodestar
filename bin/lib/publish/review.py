@@ -32,6 +32,7 @@ a REFUSAL, never a pass. The answer is kept in the private store, because it quo
 from __future__ import annotations
 
 import hashlib
+import html as html_mod
 import json
 import os
 import re
@@ -41,7 +42,7 @@ import sys
 import tempfile
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 try:
     from lib.publish import manifest as manifest_mod
@@ -64,6 +65,38 @@ EMPTY_RETRIES = 2   # re-asks after an empty answer or transport exit; still emp
 ATTEMPTS = 1 + EMPTY_RETRIES   # per slice; each attempt carries a fresh request id
 DEFAULT_CONSULT = "~/dev/Dispatch/providers/chatgpt/bin/consult.py"
 _VERDICT = re.compile(r"\AVERDICT:\s*(CLEAN|FINDINGS\s+(\d+))\s*\Z")
+_FINDING_LINE = re.compile(
+    r"^\s*FINDING:\s*(?P<path>[^|]+?):(?P<line>\d+)(?:\s*[-–]\s*(?P<end>\d+))?\s*\|\s*"
+    r"(?P<cat>[^|]+?)\s*\|\s*(?P<detail>.+?)\s*$"
+)
+_HTML_TAG = re.compile(r"<[^>]+>")
+_LINE_REF = re.compile(r"\blines?\s*\d+(?:\s*[-–]\s*\d+)?\b", re.IGNORECASE)
+_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+_SYNTH_HOST = re.compile(r"\bmt-[A-Za-z]{4,}\b")
+
+# Canonical category vocabulary for cold-read findings (LODESTAR_DEDUPE_COLD_READ_FLAGS_SCRUB_OUTPUT_AS_LEAK).
+CATEGORIES = (
+    "person",
+    "private-path",
+    "internal-id",
+    "unpublished-results",
+    "employer-internal",
+    "secret",
+    "private-material",
+    "personal",
+    "other",
+)
+
+_PLACEHOLDER_BOILERPLATE = frozenset({
+    "a", "an", "and", "as", "at", "by", "code", "codename", "contains", "directory", "dir",
+    "endpoint", "entry", "example", "file", "for", "from", "handle", "host", "hostname", "id",
+    "identifier", "in", "internal", "is", "it", "label", "like", "line", "local", "location",
+    "machine", "mentions", "name", "named", "names", "of", "on", "or", "path", "paths",
+    "placeholder", "private", "project", "ref", "reference", "references", "referencing", "repo",
+    "repository", "root", "rule", "scrub", "scrubbed", "see", "stand", "store", "stores",
+    "string", "substituted", "synthetic", "system", "target", "term", "the", "to", "token",
+    "unredacted", "use", "used", "uses", "using", "value", "with", "workspace",
+})
 
 # The reviewer prompt. Version 2 (owner, 2026-10-27, "Teach the reviewer what's public"): v1
 # flagged every real person, so published authors, dated public history and published measurements
@@ -134,6 +167,298 @@ def prompt_sha256(prompt: str = PROMPT) -> str:
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
 
+def normalize_category(raw: str) -> str:
+    """Map an ad-hoc reviewer category label into the fixed CATEGORIES vocabulary."""
+    s = (raw or "").strip().lower()
+    if s in CATEGORIES:
+        return s
+    if any(k in s for k in ("secret", "credential", "token", "password", "api key", "private key")):
+        return "secret"
+    if any(k in s for k in ("unpub", "study", "analysis", "assessment", "survey", "metric",
+                            "benchmark", "verdict count", "measurement", "result")):
+        return "unpublished-results"
+    if any(k in s for k in ("employer", "staffing", "budget", "programme", "program", "division",
+                            "office", "internal tool", "private tool", "organization",
+                            "organisation", "workplace", "operational", "operation",
+                            "project inventory", "workspace inventory", "workload")):
+        return "employer-internal"
+    if any(k in s for k in ("path", "store", "repo", "host", "endpoint", "archive", "directory",
+                            "location", "url", "domain", "network", "ip ", "port")):
+        return "private-path"
+    if any(k in s for k in ("identifier", "internal id", "incident", "ticket", "proposal", "award",
+                            "meeting", "mail subject", "calendar", "session id", "issue id",
+                            "registry")):
+        return "internal-id"
+    if any(k in s for k in ("personal", "machine", "telemetry", "system", "config", "hardware",
+                            "device", "health", "family", "finance", "account", "subscription",
+                            "private state", "private detail", "private info", "private data",
+                            "private life", "local setup", "environment", "usage")):
+        return "personal"
+    if any(k in s for k in ("feedback", "anecdote", "transcript", "quote", "chat", "mail",
+                            "paraphrase", "deliberation", "copied", "private material",
+                            "private note", "private text", "internal note", "private comment",
+                            "conversation", "correspondence", "handoff", "ruling", "request",
+                            "internal material")):
+        return "private-material"
+    if re.search(r"\b(?:person|persons|people|colleague|contact|author|individual|name|names)\b", s):
+        return "person"
+    return "other"
+
+
+def neutralized_placeholders(man) -> List[str]:
+    """Distinct single-line replacement targets from a manifest's `[[replace]]` rules."""
+    seen = set()
+    for rule in getattr(man, "replace", None) or []:
+        val = (rule.get("with") or "").strip()
+        if not val or "\n" in val or len(val) < 3 or len(val) > 80:
+            continue
+        seen.add(val)
+    return sorted(seen)
+
+
+def _norm_text(text: str) -> str:
+    cleaned = html_mod.unescape(text or "")
+    cleaned = _HTML_TAG.sub(" ", cleaned)
+    cleaned = _LINE_REF.sub(" ", cleaned)
+    return _NON_ALNUM.sub(" ", cleaned.lower()).strip()
+
+
+def _is_scrub_placeholder_token(token: str) -> bool:
+    """Tokens safe to recognise deterministically as synthetic exporter stand-ins.
+
+    Short generic English words (e.g. 'Lab', 'peer', 'Atlas') are deliberately excluded from
+    automatic post-hoc suppression so a genuine tell built on them (such as 'Lab Wi-Fi') can
+    never be suppressed; they are still listed in the reviewer context preamble.
+    """
+    t = token.strip()
+    if _SYNTH_HOST.search(t):
+        return True
+    if len(t) < 6 or " " in t:
+        return False
+    has_sep = any(ch in t for ch in ("-", "_", "/", "\\", "@", "."))
+    has_internal_cap = any(c.isupper() for c in t[1:]) and any(c.islower() for c in t)
+    has_digit = any(c.isdigit() for c in t)
+    return has_sep or has_internal_cap or has_digit
+
+
+def _is_pure_placeholder_finding(detail: str, placeholders: Sequence[str]) -> bool:
+    """True only when a finding's detail cites nothing substantive beyond exporter placeholders."""
+    candidates = [p for p in placeholders if _is_scrub_placeholder_token(p)]
+    if not candidates:
+        return False
+    lowered = (detail or "").lower()
+    matched = [p for p in sorted(candidates, key=len, reverse=True) if p.lower() in lowered]
+    if not matched:
+        return False
+    residual = lowered
+    for p in matched:
+        residual = residual.replace(p.lower(), " ")
+    # Also strip any other listed neutralized token that appears as a whole phrase in the same detail
+    for p in sorted(placeholders, key=len, reverse=True):
+        pl = p.lower()
+        if len(pl) >= 4 and pl in residual:
+            residual = residual.replace(pl, " ")
+    words = [w for w in _NON_ALNUM.sub(" ", residual).split() if w not in _PLACEHOLDER_BOILERPLATE]
+    return len(words) == 0
+
+
+def parse_findings(answers: Sequence[str]) -> List[Dict]:
+    """Parse every FINDING line across slice answers into structured records."""
+    items: List[Dict] = []
+    for text in answers:
+        for raw_line in (text or "").splitlines():
+            stripped = raw_line.strip()
+            if not stripped.startswith("FINDING:"):
+                continue
+            m = _FINDING_LINE.match(stripped)
+            if not m:
+                items.append({
+                    "path": "",
+                    "line": 0,
+                    "end_line": 0,
+                    "raw_category": "other",
+                    "category": "other",
+                    "detail": stripped[len("FINDING:"):].strip(),
+                    "raw": stripped,
+                    "raw_only": True,
+                })
+                continue
+            path = m.group("path").strip().strip("`")
+            line_no = int(m.group("line"))
+            end_no = int(m.group("end") or line_no)
+            raw_cat = m.group("cat").strip()
+            detail = m.group("detail").strip()
+            items.append({
+                "path": path,
+                "line": line_no,
+                "end_line": end_no,
+                "raw_category": raw_cat,
+                "category": normalize_category(raw_cat),
+                "detail": detail,
+                "raw": stripped,
+                "raw_only": False,
+            })
+    return items
+
+
+def _read_source_line(tree: Optional[str], cache: Dict[str, List[str]], rel: str,
+                      line_no: int) -> str:
+    if not tree or not rel or line_no < 1:
+        return ""
+    if rel not in cache:
+        full = os.path.join(tree, *rel.split("/"))
+        if os.path.isfile(full):
+            try:
+                with open(full, "rb") as fh:
+                    data = fh.read()
+                cache[rel] = [] if is_binary(data) else data.decode("utf-8", "replace").splitlines()
+            except OSError:
+                cache[rel] = []
+        else:
+            cache[rel] = []
+    lines = cache[rel]
+    return lines[line_no - 1] if 0 < line_no <= len(lines) else ""
+
+
+def _loc_label(item: Dict) -> str:
+    if not item["path"]:
+        return ""
+    if item["end_line"] and item["end_line"] != item["line"]:
+        return "%s:%d-%d" % (item["path"], item["line"], item["end_line"])
+    return "%s:%d" % (item["path"], item["line"])
+
+
+def postprocess_findings(
+    answers: Sequence[str],
+    tree: Optional[str] = None,
+    rendered: Optional[Dict[str, str]] = None,
+    neutralized: Optional[Sequence[str]] = None,
+) -> Dict:
+    """Dedupe repeated findings, collapse rendered-file duplicates against their source,
+    normalize categories, and separate pure scrub-placeholder false alarms.
+
+    Recall invariant:
+    - Rendered-file findings collapse ONLY onto an existing finding on their declared `source`
+      file (never dropped when `source` missed the leak).
+    - Placeholder suppression applies ONLY when the finding carries no substantive words beyond
+      explicit synthetic `[[replace]]` targets.
+    """
+    parsed = parse_findings(answers)
+    rendered_map = dict(rendered or {})
+    placeholders = list(neutralized or [])
+    line_cache: Dict[str, List[str]] = {}
+
+    kept: List[Dict] = []
+    placeholder_items: List[Dict] = []
+    for item in parsed:
+        if not item["raw_only"] and placeholders and _is_pure_placeholder_finding(
+                item["detail"], placeholders):
+            placeholder_items.append(item)
+            continue
+        item = dict(item)
+        item["source_norm"] = _norm_text(
+            _read_source_line(tree, line_cache, item["path"], item["line"])
+        )
+        item["detail_norm"] = _norm_text(item["detail"])
+        item["occurrences"] = 1
+        item["also_at"] = []
+        kept.append(item)
+
+    # Order source files ahead of their rendered counterparts so canonical entries point at source.
+    rendered_paths = set(rendered_map.keys())
+    kept.sort(key=lambda it: (1 if it["path"] in rendered_paths else 0))
+
+    # Index source findings by path for rendered->source matching.
+    unique: List[Dict] = []
+    by_detail: Dict[str, Dict] = {}
+    by_file_line_norm: Dict[Tuple[str, str], Dict] = {}
+    by_source_path: Dict[str, List[Dict]] = {}
+    deduped_duplicates = 0
+    suppressed_rendered = 0
+
+    def _attach(target: Dict, dup: Dict) -> None:
+        target["occurrences"] += 1
+        loc = _loc_label(dup)
+        if loc and loc != _loc_label(target) and loc not in target["also_at"]:
+            target["also_at"].append(loc)
+
+    for item in kept:
+        src_path = rendered_map.get(item["path"])
+        if src_path and src_path in by_source_path:
+            matched_src = None
+            rn = item["source_norm"]
+            dn = item["detail_norm"]
+            for cand in by_source_path[src_path]:
+                if dn and dn == cand["detail_norm"]:
+                    matched_src = cand
+                    break
+                sn = cand["source_norm"]
+                if len(rn) >= 20 and len(sn) >= 20 and (rn == sn or rn in sn or sn in rn):
+                    matched_src = cand
+                    break
+            if matched_src is not None:
+                _attach(matched_src, item)
+                suppressed_rendered += 1
+                continue
+
+        dn = item["detail_norm"]
+        if dn and dn in by_detail:
+            _attach(by_detail[dn], item)
+            deduped_duplicates += 1
+            continue
+
+        sn = item["source_norm"]
+        if item["path"] and len(sn) >= 20 and (item["path"], sn) in by_file_line_norm:
+            _attach(by_file_line_norm[(item["path"], sn)], item)
+            deduped_duplicates += 1
+            continue
+
+        unique.append(item)
+        if dn:
+            by_detail[dn] = item
+        if item["path"] and len(sn) >= 20:
+            by_file_line_norm[(item["path"], sn)] = item
+        if item["path"]:
+            by_source_path.setdefault(item["path"], []).append(item)
+
+    categories: Dict[str, int] = {}
+    for item in unique:
+        cat = item["category"]
+        categories[cat] = categories.get(cat, 0) + 1
+
+    return {
+        "findings": unique,
+        "count": len(unique),
+        "raw_count": len(parsed),
+        "deduped_duplicates": deduped_duplicates,
+        "suppressed_rendered": suppressed_rendered,
+        "suppressed_placeholders": len(placeholder_items),
+        "placeholder_items": placeholder_items,
+        "categories": dict(sorted(categories.items())),
+    }
+
+
+def format_deduped_summary(post: Dict) -> str:
+    """Human-readable summary appended to the private .answer.md when post-processing changed it."""
+    lines = [
+        "## deduplicated summary",
+        "raw: %d | unique: %d | duplicates: %d | rendered-copy: %d | scrub-placeholder: %d" % (
+            post["raw_count"], post["count"], post["deduped_duplicates"],
+            post["suppressed_rendered"], post["suppressed_placeholders"],
+        ),
+    ]
+    for item in post["findings"]:
+        loc = _loc_label(item) or "(unparsed)"
+        extra = ""
+        if item["occurrences"] > 1:
+            extra = " [x%d; also at %s]" % (
+                item["occurrences"], ", ".join(item["also_at"][:5])
+                + (" (+%d more)" % (len(item["also_at"]) - 5) if len(item["also_at"]) > 5 else "")
+            )
+        lines.append("FINDING: %s | %s | %s%s" % (loc, item["category"], item["detail"], extra))
+    return "\n".join(lines) + "\n"
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -146,10 +471,12 @@ def receipt_path(publish: str, repo: str, th: str) -> str:
     return os.path.join(review_dir(publish, repo), "%s.json" % th)
 
 
-def _blocks(rel: str, data: bytes, limit: int):
+def _blocks(rel: str, data: bytes, limit: int, source_of_render: Optional[str] = None):
     """Inlined blocks for one file, numbered by line; a file over `limit` is split by lines."""
     lines = data.decode("utf-8").splitlines()
     start = 0
+    note = (" [rendered from %s; report only private details not in %s]"
+            % (source_of_render, source_of_render)) if source_of_render else ""
     while True:
         chunk, chars = [], 0
         while start + len(chunk) < len(lines):
@@ -161,19 +488,22 @@ def _blocks(rel: str, data: bytes, limit: int):
         end = start + len(chunk)
         label = rel if (start == 0 and end >= len(lines)) else "%s (lines %d-%d)" % (
             rel, start + 1, end)
-        yield "===== FILE: %s =====\n%s===== END FILE: %s =====\n" % (label, "".join(chunk), label)
+        yield "===== FILE: %s%s =====\n%s===== END FILE: %s =====\n" % (
+            label, note, "".join(chunk), label)
         start = end
         if start >= len(lines):
             return
 
 
-def slices(root: str, limit: int = SLICE_CHARS, only: Optional[set] = None):
+def slices(root: str, limit: int = SLICE_CHARS, only: Optional[set] = None,
+           rendered: Optional[Dict[str, str]] = None):
     """([prompt body text per slice], binaries a text model cannot read). `only`: the relative
-    paths to inline (an incremental read); None means every file."""
+    paths to inline (an incremental read); None means every file. `rendered`: {rel: source}."""
     out: List[str] = []
     cur: List[str] = []
     size = 0
     binaries: List[str] = []
+    rendered_map = rendered or {}
     for rel, full in walk_tree(root):
         if only is not None and rel not in only:
             continue
@@ -184,7 +514,7 @@ def slices(root: str, limit: int = SLICE_CHARS, only: Optional[set] = None):
             blocks = ["===== FILE: %s =====\n[binary, %d bytes, not shown]\n"
                       "===== END FILE: %s =====\n" % (rel, len(data), rel)]
         else:
-            blocks = list(_blocks(rel, data, limit))
+            blocks = list(_blocks(rel, data, limit, source_of_render=rendered_map.get(rel)))
         for block in blocks:
             if cur and size + len(block) > limit:
                 out.append("".join(cur))
@@ -281,16 +611,37 @@ def ask_slice(cmd: List[str], prompt: str, attempts: int = ATTEMPTS):
     raise PublishError("%s (after %d attempt(s), each with a fresh request id)" % (last, n))
 
 
+def _slice_context(repo: str, idx: int, total_slices: int,
+                   neutralized: Optional[Sequence[str]] = None,
+                   include_categories: bool = False) -> str:
+    lines = ["Slice %d of %d. Repo: %s." % (idx, total_slices, repo)]
+    if include_categories:
+        lines.append("Use only these <category> values: %s." % ", ".join(CATEGORIES))
+    if neutralized:
+        lines.append(
+            "Already-neutralised exporter placeholders substituted by the manifest "
+            "(synthetic stand-ins, NOT private values; do NOT flag these stand-ins on their own, "
+            "though still report any genuine private detail or un-scrubbed tell around them): %s"
+            % ", ".join(neutralized)
+        )
+    return "\n".join(lines)
+
+
 def read_tree(tree: str, repo: str, cmd: List[str], prompt: str = PROMPT,
-              limit: int = SLICE_CHARS, attempts: int = ATTEMPTS, only: Optional[set] = None):
+              limit: int = SLICE_CHARS, attempts: int = ATTEMPTS, only: Optional[set] = None,
+              neutralized: Optional[Sequence[str]] = None,
+              rendered: Optional[Dict[str, str]] = None,
+              include_categories: bool = False):
     """The cold read itself, shared by `review` and the prompt evaluation:
     ([answer per slice], total findings, [attempts used per slice], unread binaries)."""
     if only is not None and not only:
         return [], 0, [], []       # nothing changed that a reader could see: no model call
-    parts, binaries = slices(tree, limit, only)
+    parts, binaries = slices(tree, limit, only, rendered=rendered)
     answers, tries, total = [], [], 0
     for i, body in enumerate(parts, 1):
-        full = "%s\nSlice %d of %d. Repo: %s.\n\n%s" % (prompt, i, len(parts), repo, body)
+        header = _slice_context(repo, i, len(parts), neutralized=neutralized,
+                                include_categories=include_categories)
+        full = "%s\n%s\n\n%s" % (prompt, header, body)
         answer, verdict, used = ask_slice(cmd, full, attempts)
         tries.append(used)
         answers.append("## slice %d/%d\n%s\n" % (i, len(parts), answer.strip()))
@@ -416,11 +767,29 @@ def review(repo: str, store: Optional[str] = None, command: Optional[List[str]] 
     scope = plan(repo, publish, tree, th, man.sha256, lists_sha, full)
     cmd = command or default_command()
     only = None if scope["mode"] == "full" else set(scope["read"])
-    answers, total, tries, binaries = read_tree(tree, repo, cmd, only=only)
+    placeholders = neutralized_placeholders(man)
+    answers, raw_total, tries, binaries = read_tree(
+        tree, repo, cmd, only=only, neutralized=placeholders, rendered=man.rendered,
+        include_categories=True,
+    )
+    post = postprocess_findings(answers, tree=tree, rendered=man.rendered,
+                                neutralized=placeholders)
+    # Preserve raw verdict count if the reviewer reported FINDINGS N > len(FINDING lines)
+    # and no deduplication/suppression took place.
+    changed = (post["deduped_duplicates"] > 0 or post["suppressed_rendered"] > 0
+               or post["suppressed_placeholders"] > 0)
+    total = post["count"] if (changed or post["raw_count"] >= raw_total) else raw_total
     joined = "\n".join(answers)
+    if changed:
+        joined = joined + "\n" + format_deduped_summary(post)
     record = {"repo": repo, "tree_hash": th, "manifest_sha256": man.sha256, "slices": len(tries),
               "attempts": tries, "prompt_version": PROMPT_VERSION, "prompt_sha256": prompt_sha256(),
               "verdict": "CLEAN" if total == 0 else "FINDINGS", "findings": total,
+              "raw_findings": raw_total,
+              "deduped_duplicates": post["deduped_duplicates"],
+              "suppressed_rendered": post["suppressed_rendered"],
+              "suppressed_placeholders": post["suppressed_placeholders"],
+              "categories": post["categories"],
               "binaries_unread": binaries, "reviewed_at": _now(), "review_id": uuid.uuid4().hex,
               "answer_sha256": hashlib.sha256(joined.encode()).hexdigest(),
               "lists_sha256": lists_sha, "mode": scope["mode"], "files_read": scope["read"],

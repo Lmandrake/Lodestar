@@ -69,8 +69,8 @@ def resolve_repo(explicit=None):
     if conversations.is_drive_path(here):
         return here
     sys.exit("not inside a git repository or a Drive project, and no --repo given.\n"
-             "A session launched from an unrooted directory is throwaway by standing rule; "
-             "pass --repo to name a project explicitly.")
+             "A session launched outside any project has no record home until Mandrake names its "
+             "project; pass --repo to name it.")
 
 
 def cmd_status(repo):

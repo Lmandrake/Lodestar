@@ -318,21 +318,21 @@ class TestLocalResolvesASymlinkedDevRoot(unittest.TestCase):
         os.symlink(self.real, self.root)
 
     def test_a_path_under_a_symlinked_root_resolves_to_the_real_root(self):
-        self.assertEqual(self.local(os.path.join(self.root, "Repo"), dev_root=self.root),
+        self.assertEqual(self.local(os.path.join(self.root, "Repo"), project_roots=self.root),
                          os.path.join(self.real, "Repo"))
 
     def test_a_symlink_below_the_root_is_left_for_the_guard_to_refuse(self):
         os.symlink(os.path.join(self.real, "inner"), os.path.join(self.real, "linked"))
-        out = self.local(os.path.join(self.root, "linked", "Repo"), dev_root=self.root)
+        out = self.local(os.path.join(self.root, "linked", "Repo"), project_roots=self.root)
         self.assertEqual(out, os.path.join(self.real, "linked", "Repo"))
 
     def test_a_plain_root_and_an_outside_path_are_untouched(self):
         plain = os.path.join(self.tmp, "plain")
         os.makedirs(plain)
-        self.assertEqual(self.local(os.path.join(plain, "R"), dev_root=plain),
+        self.assertEqual(self.local(os.path.join(plain, "R"), project_roots=plain),
                          os.path.join(plain, "R"))
-        self.assertEqual(self.local("/elsewhere/R", dev_root=self.root), "/elsewhere/R")
-        self.assertEqual(self.local("", dev_root=self.root), "")
+        self.assertEqual(self.local("/elsewhere/R", project_roots=self.root), "/elsewhere/R")
+        self.assertEqual(self.local("", project_roots=self.root), "")
 
 
 class TestObserveTreatsACompatibilityLinkAsMoved(unittest.TestCase):

@@ -341,6 +341,55 @@ class FinalAlertTest(Base):
         rk.transition(ob, "accept", "mt-a/cli", self.root, machine_key="mt-a")
         self.assertEqual(self.state()[ob]["state"], "open")
 
+    def test_accepting_a_final_alert_clears_the_label_but_keeps_the_record(self):
+        """Accepting IS the answer to the alert, so the label goes; the timestamp stays, so
+        "the alert fired at T" is still distinguishable from "it never fired"."""
+        ob = self.propose()["ob"]
+        rk.tick(self.root, T0 + timedelta(days=15), "mt-a/bearing", machine_key="mt-a")
+        as_of = T0 + timedelta(days=16)
+        loud = self.state(as_of)[ob]
+        self.assertIn("FINAL ALERT", rk.describe(loud))  # still proposed: must stay loud
+        self.assertTrue(loud["alert_pending"])
+        rk.transition(ob, "accept", "mt-a/cli", self.root, machine_key="mt-a")
+        rec = self.state(as_of)[ob]
+        self.assertEqual(rec["state"], "open")
+        self.assertNotIn("FINAL ALERT", rk.describe(rec))
+        self.assertFalse(rec["alert_pending"])
+        self.assertTrue(rec["final_alert"])  # fired, and that is still on the record
+        self.assertEqual(rk.counts(self.state(as_of), as_of)["awaiting_ack"], 0)
+        self.assertTrue(rk._rank(rec)[2])  # no longer pinned to the top of --sticky
+        with self.assertRaises(rk.Refused):  # and `ack` is still the wrong verb for it
+            rk.transition(ob, "ack", "mt-a/cli", self.root, machine_key="mt-a")
+
+    def test_never_fired_is_not_the_same_record_as_fired_then_answered(self):
+        """"" (never fired) and a timestamp (fired, answered) must stay distinguishable."""
+        quiet = self.propose(message="m1", when=at(14))["ob"]  # too young to have fired
+        fired = self.propose(message="m2")["ob"]
+        rk.tick(self.root, T0 + timedelta(days=15), "mt-a/bearing", machine_key="mt-a")
+        rk.transition(fired, "accept", "mt-a/cli", self.root, machine_key="mt-a")
+        rk.transition(quiet, "accept", "mt-a/cli", self.root, machine_key="mt-a")
+        state = self.state(T0 + timedelta(days=16))
+        self.assertEqual(state[quiet]["final_alert"], "")
+        self.assertTrue(state[fired]["final_alert"])
+        self.assertFalse(state[quiet]["alert_pending"])
+        self.assertFalse(state[fired]["alert_pending"])
+
+    def test_a_dropped_proposal_stops_carrying_the_final_alert_too(self):
+        ob = self.propose()["ob"]
+        rk.tick(self.root, T0 + timedelta(days=15), "mt-a/bearing", machine_key="mt-a")
+        rk.transition(ob, "drop", "mt-a/cli", self.root, machine_key="mt-a")
+        rec = self.state(T0 + timedelta(days=16))[ob]
+        self.assertEqual(rec["state"], "dropped")
+        self.assertFalse(rec["alert_pending"])
+        self.assertNotIn("FINAL ALERT", rk.describe(rec))
+
+    def test_dm_line_does_not_re_announce_an_accepted_final_alert(self):
+        ob = self.propose()["ob"]
+        rk.tick(self.root, T0 + timedelta(days=14), "mt-a/bearing", machine_key="mt-a")
+        rk.transition(ob, "accept", "mt-a/cli", self.root, machine_key="mt-a")
+        line = rk.dm_line(self.root, T0 + timedelta(days=14)) or ""
+        self.assertNotIn("FINAL ALERT", line)
+
     def test_dm_line_on_change_only_and_counts_only(self):
         self.propose(title="SENTINEL-7f3a title")
         line = rk.dm_line(self.root, T0)

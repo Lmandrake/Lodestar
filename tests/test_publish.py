@@ -51,7 +51,7 @@ MANIFEST = """repo = "Demo"
 public_remote = "%(remote)s"
 require_gitleaks = %(gl)s
 include = ["README.md", "src/**", "docs/"]
-exclude = ["src/private/**"]
+exclude = ["src/private/**", "notes.md"]
 """
 
 
@@ -178,7 +178,7 @@ class CleanControl(PublishBase):
     def test_exclude_beats_explicit_include_of_same_file(self):
         with open(os.path.join(self.pub, "Demo.toml"), "w") as fh:
             fh.write('repo = "Demo"\ninclude = ["README.md", "notes.md"]\n'
-                     'exclude = ["notes.md"]\nrequire_gitleaks = false\n')
+                     'exclude = ["notes.md", "src/**", "docs/"]\nrequire_gitleaks = false\n')
         build_mod.build("Demo")
         self.assertFalse(os.path.exists(os.path.join(common.tree_dir("Demo"), "notes.md")))
 
@@ -780,6 +780,23 @@ class Refusals(PublishBase):
         open(os.path.join(self.pub, "Demo.toml"), "w").write(text)
         with self.assertRaisesRegex(PublishError, "select nothing"):
             build_mod.build("Demo")
+
+    def test_uncovered_file_refused_and_named(self):
+        self.write("unlisted/orphan.py", "x = 1\n")
+        self.commit_push("add orphan")
+        with self.assertRaisesRegex(PublishError, r"neither include nor exclude.*unlisted/orphan\.py"):
+            build_mod.build("Demo")
+
+    def test_explicitly_excluded_file_passes_coverage_guard(self):
+        self.write("unlisted/orphan.py", "x = 1\n")
+        self.commit_push("add orphan")
+        toml_path = os.path.join(self.pub, "Demo.toml")
+        with open(toml_path, "r", encoding="utf-8") as fh:
+            text = fh.read().replace('"notes.md"', '"notes.md", "unlisted/orphan.py"')
+        with open(toml_path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        rec = build_mod.build("Demo")
+        self.assertNotIn("unlisted/orphan.py", rec["selected"])
 
     def test_no_private_store_fails_closed(self):
         os.environ["LODESTAR_PRIVATE_ROOT"] = os.path.join(self.d, "nowhere")

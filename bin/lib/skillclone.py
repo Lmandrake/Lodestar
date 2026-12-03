@@ -187,60 +187,157 @@ def remote_host(url: str) -> str:
     return host
 
 
-def dev_root() -> str:
-    """Where this deployment keeps its managed projects: `dev_root` in `sync/deployment.json`.
+#: The three answers `scan_roots` can give. Distinct strings on purpose: "I could not look",
+#: "I looked and this machine has nothing" and "I looked and here is what I found" are three
+#: facts, and collapsing any two of them is this estate's most expensive bug class (fleet rule,
+#: 2026-11-17). A FOURTH fact — a root a registry row names that is not on disk — rides on `OK`
+#: with a populated `missing`, because one unreachable parent must not erase the parents that
+#: were measured fine.
+UNMEASURED = "unmeasured"
+EMPTY = "empty"
+OK = "ok"
 
-    `LODESTAR_DEV_ROOT` still wins (a test sandbox). There is no `~/dev` default: an absent
-    config raises `deployment.ConfigError` by name, as every deployment value does.
+
+class RootScan(NamedTuple):
+    """What `scan_roots` read, and what it could not.
+
+    `declared` is how many distinct parents the registry named in total — a measured 0 when the
+    registry is readable and has no rows, never a stand-in for "could not look".
     """
-    override = os.environ.get("LODESTAR_DEV_ROOT")
-    if override:
-        return os.path.expanduser(override)
-    from . import deployment  # lazy: a missing config must be sayable, not an import crash
-    return deployment.dev_root()
+    status: str
+    detail: str
+    roots: Tuple[str, ...]
+    missing: Tuple[str, ...]
+    declared: int
 
 
-def checkouts(root: Optional[str] = None) -> List[Tuple[str, Optional[str]]]:
-    """[(path, origin)] for every git checkout directly under the dev root. One level only.
+class InventoryUnmeasured(RuntimeError):
+    """The checkout inventory could not be built, so there is no inventory to reason about.
 
-    One level is the whole contract: every registered repo lives at `~/dev/<something>`, and
-    walking deeper would find vendored and nested repos (RimWorld carries some) that must never
-    be adopted as a registry row.
+    🔴 Raised rather than returning `[]`, because every caller treats an empty inventory as
+    "no checkout here holds this": `adopt` would clone a second copy of a repo already on
+    disk, and `former_instance` would call a mid-rename row simply absent. "Could not look"
+    and "looked and found none" must not be the same value (fleet rule, 2026-11-17).
     """
-    base = root or dev_root()
-    found = []  # type: List[Tuple[str, Optional[str]]]
+
+
+def scan_roots(registry_path: Optional[str] = None) -> RootScan:
+    """Where to look for checkouts, derived from the parents the registry's own rows name.
+
+    🔴 **`dev_root` is RETIRED** (owner's ruling, 2026-11-18: *"I would actually like to totally
+    retire it... Make it entirely flexible for path, period."*). No config value names a parent
+    directory any more, and no code asks whether a project lives under one.
+
+    A registry row already carries an arbitrary absolute `Path`, so the set of directories worth
+    globbing is `{dirname(realpath(expanduser(row.path)))}`. Measured against the live registry,
+    2026-11-18: that is exactly two parents (80 rows under one, 1 under another) — so the
+    owner's inventory is unchanged BY CONSTRUCTION, and a second person whose projects sit at
+    four unrelated parents gets all four with nothing configured.
+
+    A parent a row names which is not a directory on disk is reported in `missing` and named in
+    `detail`: it is a failure, not an empty set, and silently dropping it would hide an unmounted
+    volume or a tree someone moved.
+    """
+    from . import registry  # lazy: registry imports nothing from here, keep it that way
+
+    path = registry_path or paths.registry_file()
+    if not os.path.isfile(path):
+        return RootScan(UNMEASURED,
+                        "no registry to derive scan roots from at %s; refusing to report an "
+                        "empty inventory, which would read as 'no checkouts here'" % path,
+                        (), (), 0)
     try:
-        names = sorted(os.listdir(base))
-    except OSError:
-        return found
-    for name in names:
-        full = os.path.join(base, name)
-        if name.startswith(".") or not os.path.isdir(full):
-            continue
-        if not os.path.exists(os.path.join(full, ".git")):
-            continue
-        if os.path.exists(os.path.join(full, ".lodestar-untracked")):
-            continue  # an untracked project is never discovered or adopted (lib/untracked.py)
-        found.append((full, observe_remote(full)))
+        entries = registry.entries(path)
+    except Exception as error:
+        return RootScan(UNMEASURED,
+                        "could not read %s (%s); refusing to report an empty inventory"
+                        % (path, error), (), (), 0)
+
+    declared = []  # type: List[str]
+    seen = set()
+    for entry in entries:
+        # Deduplicate on the real path, but glob the parent AS THE ROW SPELLS IT: a checkout
+        # adopted from here is recorded in the registry under the path it was found at, and a
+        # realpath (macOS `/var` -> `/private/var`, a symlinked tree) would record a spelling
+        # no other row uses (tests/test_sendreceive.py TestAdoptBeforeClone).
+        spelled = os.path.dirname(os.path.abspath(os.path.expanduser(entry.path)))
+        real = os.path.realpath(spelled)
+        if spelled and real not in seen:
+            seen.add(real)
+            declared.append(spelled)
+    declared.sort()
+
+    if not declared:
+        return RootScan(EMPTY, "%s is readable and names no project, so there is no tree to "
+                               "scan: a measured empty set, not a failure" % path, (), (), 0)
+
+    roots = tuple(p for p in declared if os.path.isdir(p))
+    missing = tuple(p for p in declared if not os.path.isdir(p))
+    detail = "%d root(s) from %d registry row(s) in %s" % (len(roots), len(entries), path)
+    if missing:
+        detail += "; %d named root(s) NOT on disk: %s" % (len(missing), ", ".join(missing))
+    return RootScan(OK, detail, roots, missing, len(declared))
+
+
+def checkouts(roots: Optional[Sequence[str]] = None,
+              registry_path: Optional[str] = None) -> List[Tuple[str, Optional[str]]]:
+    """[(path, origin)] for every git checkout ONE LEVEL under each scan root.
+
+    `roots` defaults to `scan_roots()`'s answer — the parents the registry's rows name. Pass it
+    explicitly for a fixture, or to ask about one tree.
+
+    One level is the whole contract, and the reason this is a glob and not a walk: walking
+    deeper finds vendored and nested repos (RimWorld carries some) that must never be adopted
+    as a registry row.
+
+    🔴 Raises `InventoryUnmeasured` when the roots cannot be derived at all. An empty list here
+    means "looked and found no checkout", which is what `adopt` acts on.
+    """
+    if roots is None:
+        scan = scan_roots(registry_path)
+        if scan.status == UNMEASURED:
+            raise InventoryUnmeasured(scan.detail)
+        roots = scan.roots
+
+    found = []  # type: List[Tuple[str, Optional[str]]]
+    claimed = set()
+    for base in roots:
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            continue  # scan_roots already reported an unreachable root by name
+        for name in names:
+            full = os.path.join(base, name)
+            if name.startswith(".") or not os.path.isdir(full):
+                continue
+            if not os.path.exists(os.path.join(full, ".git")):
+                continue
+            if os.path.exists(os.path.join(full, ".lodestar-untracked")):
+                continue  # an untracked project is never adopted (lib/untracked.py)
+            key = os.path.realpath(full)
+            if key in claimed:
+                continue  # two roots reaching one tree (a symlink) is one checkout
+            claimed.add(key)
+            found.append((full, observe_remote(full)))
     return found
 
 
-def find_checkouts(url: str, root: Optional[str] = None,
+def find_checkouts(url: str, roots: Optional[Sequence[str]] = None,
                    exclude: Sequence[str] = (),
                    inventory: Optional[List[Tuple[str, Optional[str]]]] = None) -> List[str]:
-    """Checkouts under the dev root whose origin is `url`, minus `exclude` (realpaths).
+    """Checkouts under the scan roots whose origin is `url`, minus `exclude` (realpaths).
 
     `inventory` is a precomputed `checkouts()`, so a sweep missing twenty repos reads each
     checkout's origin once rather than twenty times (it is a git call per repo, on a slow
     drive).
     """
     skip = set(os.path.realpath(path) for path in exclude)
-    listing = checkouts(root) if inventory is None else inventory
+    listing = checkouts(roots) if inventory is None else inventory
     return [path for path, origin in listing
             if origin and same_remote(origin, url) and os.path.realpath(path) not in skip]
 
 
-def former_instance(entry, root: Optional[str] = None,
+def former_instance(entry, roots: Optional[Sequence[str]] = None,
                     inventory: Optional[List[Tuple[str, Optional[str]]]] = None
                     ) -> Optional[Tuple[str, str]]:
     r"""Is a PREVIOUS identity of this row still checked out here? (path, what matched) or None.
@@ -274,7 +371,7 @@ def former_instance(entry, root: Optional[str] = None,
     if not former:
         return None
 
-    listing = checkouts(root) if inventory is None else inventory
+    listing = checkouts(roots) if inventory is None else inventory
     destination = os.path.realpath(os.path.expanduser(entry.path))
 
     for path, origin in listing:
@@ -554,7 +651,7 @@ def _discard_partial(destination: str) -> None:
 
 
 def adopt(entry, url: str, where: Optional[str], dry_run: bool, entries=(),
-          root: Optional[str] = None,
+          roots: Optional[Sequence[str]] = None,
           registry_path: Optional[str] = None,
           inventory: Optional[List[Tuple[str, Optional[str]]]] = None) -> Optional[Attempt]:
     """Adopt an existing checkout of `url` for `entry` instead of cloning. None: none found.
@@ -565,7 +662,7 @@ def adopt(entry, url: str, where: Optional[str], dry_run: bool, entries=(),
     from . import registry  # lazy: registry imports nothing from here, keep it that way
 
     others = [os.path.expanduser(other.path) for other in entries if other.name != entry.name]
-    found = find_checkouts(url, root, exclude=others, inventory=inventory)
+    found = find_checkouts(url, roots, exclude=others, inventory=inventory)
     if not found:
         return None
     if len(found) > 1:
@@ -634,7 +731,7 @@ def clone_missing(names: List[str], entries, mapping: Dict[str, str],
                   attempts_path: Optional[str] = None,
                   limit: int = MAX_CLONES_PER_SWEEP,
                   where: Optional[str] = None,
-                  root: Optional[str] = None,
+                  roots: Optional[Sequence[str]] = None,
                   registry_path: Optional[str] = None,
                   machine_key: Optional[str] = None) -> List[Attempt]:
     """Clone up to `limit` of `names`, honouring participation, retirement and backoff.
@@ -667,8 +764,8 @@ def clone_missing(names: List[str], entries, mapping: Dict[str, str],
             continue
         url, source = url_for(name, mapping)
         if inventory is None:
-            inventory = checkouts(root)
-        adopted = adopt(entry, url, where, dry_run, entries, root, registry_path, inventory)
+            inventory = checkouts(roots, registry_path)
+        adopted = adopt(entry, url, where, dry_run, entries, roots, registry_path, inventory)
         if adopted is not None:
             results.append(adopted)
             continue

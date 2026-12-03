@@ -10,6 +10,7 @@ import unittest
 
 from lib import machine
 from tests import needs_private, real_home_key, real_key  # noqa: E402
+from tests import deployment_tests
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -79,6 +80,7 @@ class TestHostReachable(unittest.TestCase):
 
 
 @needs_private("machines.md", "sync/private-store.json")
+@deployment_tests.this_fleet_role('home')
 class TestRealMachinesFile(unittest.TestCase):
     """The whole point of the feature: tower genuinely cannot reach the private host."""
 

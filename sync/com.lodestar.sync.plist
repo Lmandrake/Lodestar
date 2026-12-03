@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Lodestar multi-machine sync sweep. Install with docs/SYNC_AGENT.md.
+
+  Notes that are load-bearing, not decoration:
+
+  - PATH is set explicitly because launchd supplies only /usr/bin:/bin:/usr/sbin:/sbin and
+    never reads a shell rc file. Homebrew is listed first so the sweep uses the same git
+    binary as an interactive shell rather than Apple's /usr/bin/git shim.
+  - ~/ClaudeWork/python/py (the one pinned interpreter, uv 3.13) by absolute path, per
+    design/specs/PYTHON_INTERPRETER_POLICY.md. Never Apple's system python3 (3.9.6) or a
+    Homebrew python, which floats majors and moves Cellar paths.
+  - Both log paths are set because launchd discards stdout and stderr by default, and a job
+    that dies at startup with no log is undiagnosable.
+  - sync.py runs ‑‑quiet, so stdout stays empty and only real errors reach the .err file.
+    "Did it run?" is answered by the Last sweep timestamp in SYNC.md, which updates every
+    sweep ‑‑ a per-sweep log line would grow unbounded at ~700 sweeps a day with no rotation.
+  - StartInterval 3607s is ~1 hour, off-round on purpose so this job does not land on the
+    same instant as every other timer on the machine.
+  - HOURLY IS A DELIBERATE CEILING ON TRAFFIC, and it is not merely "slower". Cross-machine
+    latency IS this interval: a file written here can take up to an hour to reach the other
+    machine. Anything that needs to cross sooner must run `bin/sync.py` by hand ‑‑ that is the
+    intended escape hatch and it takes no argument. Do not "fix" a slow hand-off by lowering
+    this number; the traffic a ~2-minute cadence generated is why it is not one.
+  - This job cannot answer a prompt of any kind. Auth must already be non-interactive:
+    SSH keys reachable without an agent, or a configured credential helper.
+  - The kill switch is a file: `touch ~/dev/Lodestar/PAUSE` halts every sweep immediately,
+    with no need to unload the job.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lodestar.sync</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>@PY@</string>
+        <string>@LODESTAR@/bin/sync.py</string>
+        <string>--quiet</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>StartInterval</key>
+    <integer>3607</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>@LOGS@/lodestar-sync.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOGS@/lodestar-sync.err</string>
+
+    <!-- STANDARD, NEVER BACKGROUND (2026-10-22). On the Laptop both E cores are saturated by
+         endpoint-security software all day, and Darwin-BG work makes ~zero progress there
+         (Machinist knowledge/laptop-responsiveness-2026-10-22.md): one Background sweep ran
+         09:48 to 13:39, published nothing for five hours, and its git timeouts flagged healthy
+         repos. sync.py bounds itself instead: a 40-min soft deadline and a 55-min watchdog.
+         LowPriorityIO keeps its git I/O from competing with interactive work. -->
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>LowPriorityIO</key>
+    <true/>
+</dict>
+</plist>

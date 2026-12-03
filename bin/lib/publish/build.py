@@ -2,8 +2,10 @@
 
 Refuses: a dirty or unpushed source, symlinks and submodules anywhere in the commit, a selected
 binary outside the manifest's `binaries`, any selected file over `max_file_bytes`, a selected
-`.gitattributes`/`.gitmodules`, a replacement or allowance that no longer matches anything, and
-an include glob that selects nothing (a stale manifest is an error, not a quieter export).
+`.gitattributes`/`.gitmodules`, a replacement or allowance that no longer matches anything, an
+include glob that selects nothing (a stale manifest is an error, not a quieter export), and any
+source-commit file that matches neither `include` nor `exclude` (exclusion must be a recorded
+decision, never silent omission).
 """
 
 from __future__ import annotations
@@ -78,6 +80,14 @@ def build(repo: str, store: str = None) -> Dict:
     unused = man.include.unused(all_rels)
     if unused:
         raise PublishError("include glob(s) select nothing (stale manifest): %s" % ", ".join(unused))
+    uncovered = sorted(rel for rel in all_rels if not man.covered(rel))
+    if uncovered:
+        shown = ", ".join(uncovered[:20])
+        if len(uncovered) > 20:
+            shown += " (+%d more)" % (len(uncovered) - 20)
+        raise PublishError(
+            "%d file(s) in source commit match neither include nor exclude "
+            "(add each to include or exclude): %s" % (len(uncovered), shown))
     chosen = [e for e in entries if man.selected(e[3])]
     generated = {g["path"] for g in man.generate}
     for _m, _k, _s, rel in chosen:

@@ -29,7 +29,10 @@ Four properties a fresh reader must not break:
 The 14-day rule (ruling 7): an unaccepted proposal at 14 days gets ONE `final_alert` event,
 recorded before the DM line that announces it; it stays proposed until he acknowledges it
 (`ack`), and only an acknowledged proposal lapses. The verb for "not going to do it" is
-`drop` (ruling 9, 08:25).
+`drop` (ruling 9, 08:25). The LABEL is `rec["alert_pending"]` — the one place that decides
+whether "FINAL ALERT" is shown, and the only thing any surface may test: the stored
+`final_alert` timestamp records that the alert fired and when, and is never cleared, so any
+transition (accept included) answers the alert and silences the label without erasing it.
 """
 
 from __future__ import annotations
@@ -702,6 +705,12 @@ def fold(events: Iterable[Dict], as_of: Optional[datetime] = None) -> Dict[str, 
                               and rec["due"] < as_of.astimezone().date().isoformat())
         rec["snoozed"] = bool(rec["snoozed_until"]
                               and rec["snoozed_until"] > as_of.astimezone().date().isoformat())
+        # The alert is pending only while it is still unanswered, i.e. still `proposed`. Any
+        # transition IS an answer to "accept, drop, or ack": accepting is the right answer when
+        # the work is live, so it must clear the label, and no second verb should be needed.
+        # `final_alert` keeps its timestamp (fired, and when) — distinct from "" (never fired).
+        rec["alert_pending"] = bool(rec["final_alert"] and not rec["acked"]
+                                    and rec["state"] == "proposed")
         result[ob] = rec
     return result
 
@@ -722,7 +731,7 @@ def counts(state: Dict[str, Dict], as_of: Optional[datetime] = None) -> Dict[str
         elif rec["state"] == "proposed":
             c["proposed"] += 1
             c["aging"] += int(reckqueue.is_aging(rec, as_of))
-            if rec["final_alert"] and not rec["acked"]:
+            if rec["alert_pending"]:
                 c["awaiting_ack"] += 1
             if rec.get("class") == "unclassified":
                 c["unclassified"] += 1
@@ -755,7 +764,7 @@ def transition(prefix: str, ev: str, by: str, root: Optional[str] = None,
     rec = resolve(state, prefix)
     seen = sorted(set(rec["heads"]) | set(rec["tips"]))
     if ev == "ack":
-        if not rec["final_alert"] or rec["acked"] or rec["state"] != "proposed":
+        if not rec["alert_pending"]:
             raise Refused("%s has no final alert awaiting acknowledgement" % rec["ob"])
         # ONE event, so no crash can leave it acknowledged but not lapsed.
         lapse = make_event("lapse", rec["ob"], by, supersedes=seen, ack=True,
@@ -1192,7 +1201,7 @@ def sticky_line(cwd: Optional[str] = None, root: Optional[str] = None,
 def _rank(rec: Dict) -> Tuple:
     order = {"conflict": 0, "open": 1, "proposed": 2}
     return (order.get(rec["state"], 9), not rec["overdue"],
-            not (rec["final_alert"] and not rec["acked"]), rec["due"] or "9999",
+            not rec["alert_pending"], rec["due"] or "9999",
             rec["proposed_at"])
 
 
@@ -1202,7 +1211,7 @@ def describe(rec: Dict) -> str:
         bits.append("OVERDUE")
     if rec["due"]:
         bits.append("due %s" % rec["due"])
-    if rec["final_alert"] and not rec["acked"]:
+    if rec["alert_pending"]:
         bits.append("FINAL ALERT")
     if rec.get("class") == "unclassified":
         bits.append("unclassified")
@@ -1230,8 +1239,7 @@ def dm_line(root: Optional[str] = None, as_of: Optional[datetime] = None,
     now_sets = {
         "proposed": sorted(r["ob"] for r in state.values() if r["state"] == "proposed"),
         "overdue": sorted(r["ob"] for r in state.values() if r["overdue"]),
-        "final": sorted(r["ob"] for r in state.values()
-                        if r["state"] == "proposed" and r["final_alert"] and not r["acked"]),
+        "final": sorted(r["ob"] for r in state.values() if r["alert_pending"]),
         "conflict": sorted(r["ob"] for r in state.values() if r["state"] == "conflict"),
     }
     path = path or notified_path()

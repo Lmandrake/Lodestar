@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Tickets for every Lodestar project, from any repo, in one line (D30, 2026-10-21).
 
-    ticket new   --project P --type build|bug|repair|action|note "title"
+    ticket new   --project P --type build|bug|repair|action|note|design "title"
                  [--body TEXT|-] [--owner O] [--due D] [--act-by D] [--effort 30m] [--next]
                  [--link commit:abc] [--source agent] [--likely-fix L] [--private] [--offline]
                  [--check JSON | --gap REASON]     # outcome check (lib/outcome.py); default: a gap
     ticket list  [--project P | --all] [--status S] [--type T] [--mine] [--json]
     ticket show  ID
     ticket move  ID proposed|open|active|blocked [--why TEXT]
-    ticket close ID [--said "his words" | --evidence commit:<sha>] [--release]   # reason optional (D31)
+    ticket close ID [--said "his words" | --evidence commit:<sha>] [--live SPEC] [--release]   # reason optional (D31)
+    ticket recheck [--project P | --all] [--no-push] [--dry-run] [--json]   # re-verify live promises; reopen dead ones in place
     ticket drop  ID [--said "his words"]      # both name the dependents that lost a blocker
     ticket edit  ID [--due D] [--act-by D] [--owner O] [--effort E] [--next|--not-next]
                  [--snooze-until D] [--title T] [--note TEXT] [--check JSON | --gap REASON]
@@ -171,7 +172,17 @@ def main(argv=None) -> int:
         if verb == "close":
             p.add_argument("--release", action="store_true",
                            help="move dependents whose blockers are now all done to open")
+            p.add_argument("--live", default=None, metavar="SPEC",
+                           help="operational liveness promise checked at close and by `ticket recheck` "
+                                "(reading=<path> max_age=<dur> | hook=<path> | unit=<label> | 'once: <reason>')")
         p.add_argument("--no-push", action="store_true")
+
+    p = sub.add_parser("recheck")
+    p.add_argument("--project")
+    p.add_argument("--all", action="store_true")
+    p.add_argument("--no-push", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("ready")
     p.add_argument("--project")
@@ -350,7 +361,9 @@ def _run(a) -> int:
     if a.verb in ("move", "close", "drop"):
         status = {"close": "done", "drop": "dropped"}.get(a.verb) or a.status
         before = tk.find(a.id)[0]
-        f, state = tk.move(a.id, status, said=a.said, why=a.why, evidence=a.evidence, push=push)
+        live = getattr(a, "live", None) if a.verb == "close" else None
+        f, state = tk.move(a.id, status, said=a.said, why=a.why, evidence=a.evidence,
+                           push=push, live=live)
         print("%s %s  (%s)" % (a.id, f.get("status"), state))
         if status in ("open", "active") and before.get("status") == "blocked":
             left = [(x, s) for x, s in tk.blocker_states(before, external=False) if s != "done"]
@@ -375,6 +388,23 @@ def _run(a) -> int:
                         tk.describe(w, _session_public()) for w in r["waiting"])))
                 else:
                     print("  %s: named in blocks but not found on this machine" % r["id"])
+        return 0
+
+    if a.verb == "recheck":
+        homes = _homes(a)
+        rep = tk.recheck(homes=homes, push=push, dry_run=a.dry_run)
+        if a.json:
+            print(json.dumps(rep, indent=1))
+        else:
+            for item in rep["items"]:
+                if item["state"] == "dead":
+                    print("REOPENED  %s  %s (%s)" % (item["id"], item["detail"], item["action"]))
+                elif item["state"] == "live":
+                    print("LIVE      %s  %s" % (item["id"], item["detail"]))
+                else:
+                    print("ONCE      %s  %s" % (item["id"], item["detail"]))
+            print("recheck: %d checked, %d live, %d reopened, %d once" % (
+                rep["checked"], rep["live"], rep["reopened"], rep["once"]))
         return 0
 
     if a.verb == "ready":

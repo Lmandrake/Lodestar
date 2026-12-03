@@ -206,6 +206,28 @@ class TestCreate(Base):
             tk.create("alpha", "  ", "note", root=self.root)
         self.assertNotIn("refs/tickets/claims", git(self.a, "ls-remote", "origin"))  # no id burned
 
+    def test_design_type_accepted_in_new_and_edit_note(self):
+        import io
+        from contextlib import redirect_stdout
+        import ticket as ticket_cli
+        tid = "ALPHA_EXPLORE_LAYOUT_TASTE_DESIGN"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = ticket_cli.main([
+                "new", "--project", "alpha", "--type", "design", "--name", tid,
+                "--no-push", "Explore layout taste",
+            ])
+        self.assertEqual(rc, 0, buf.getvalue())
+        t, _ = tk.find(tid, self.root)
+        self.assertEqual(t["type"], "design")
+        self.assertEqual(tk.problems(t), [])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = ticket_cli.main(["edit", tid, "--note", "x", "--no-push"])
+        self.assertEqual(rc, 0, buf.getvalue())
+        t2, _ = tk.find(tid, self.root)
+        self.assertIn("x", t2["_body"])
+
     def test_public_home_guard(self):
         tk._is_public = lambda repo: True
         with self.assertRaisesRegex(tk.Refused, "github.com.*--private"):
@@ -645,3 +667,118 @@ class TestMigrateActionsNames(Base):
         rep = tk.migrate_actions("alpha", write=True, root=self.root, names=names)
         self.assertEqual(rep["ids"], ("ALPHA_FINISH_FORM_TODAY", "ALPHA_ASK_ZEBULON_EXPORT"))
         self.assertTrue(os.path.exists(os.path.join(self.a, "tickets", "ALPHA_ASK_ZEBULON_EXPORT.md")))
+
+
+class TestFastGitRemoteResolution(unittest.TestCase):
+    """Ticket LODESTAR_UNSPAWN_TICKET_HOME_RESOLUTION_GIT_TOLD_CONFIG: stdlib git-config
+    remote resolution must match `git remote get-url` 100% URL-for-URL (including insteadOf /
+    pushInsteadOf / explicit pushurl / pushdefault) and fall back cleanly to git whenever
+    worktrees, remote-affecting includes, or GIT_* config overrides are present."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.fake_home = os.path.join(self.tmp, "home")
+        os.makedirs(self.fake_home)
+        self.saved_env = {k: os.environ.get(k) for k in ("HOME", "XDG_CONFIG_HOME") + tk._GIT_CONFIG_ENV_VARS}
+        os.environ["HOME"] = self.fake_home
+        os.environ["XDG_CONFIG_HOME"] = os.path.join(self.fake_home, ".config")
+        for k in tk._GIT_CONFIG_ENV_VARS:
+            os.environ.pop(k, None)
+        tk._GLOBAL_GIT_CACHE["stamp"] = None
+        tk._GLOBAL_GIT_CACHE["rules"] = None
+
+    def tearDown(self):
+        for k, v in self.saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        tk._GLOBAL_GIT_CACHE["stamp"] = None
+        tk._GLOBAL_GIT_CACHE["rules"] = None
+
+    def _git_urls(self, repo):
+        remotes = git(repo, "remote").split()
+        out = {}
+        for name in remotes:
+            fetch = [u.strip() for u in git(repo, "remote", "get-url", "--all", name).splitlines() if u.strip()]
+            push = [u.strip() for u in git(repo, "remote", "get-url", "--push", "--all", name).splitlines() if u.strip()]
+            out[name] = (fetch, push)
+        return out
+
+    def test_insteadof_pushinsteadof_pushurl_and_precedence_match_git_exactly(self):
+        from lib import reckoning
+        # Global ~/.gitconfig with insteadOf, pushInsteadOf, and a harmless [user]-only includeIf
+        with open(os.path.join(self.fake_home, ".gitconfig-id"), "w") as fh:
+            fh.write("[user]\n\temail = test@example.com\n")
+        with open(os.path.join(self.fake_home, ".gitconfig"), "w") as fh:
+            fh.write(
+                '[includeIf "hasconfig:remote.*.url:https://priv.example/**"]\n'
+                "\tpath = ~/.gitconfig-id\n"
+                '[url "git@priv.example:"]\n'
+                "\tinsteadOf = https://priv.example/\n"
+                "\tpushInsteadOf = https://priv.example/\n"
+                '[url "git@pub.example:"]\n'
+                "\tpushInsteadOf = https://pub.example/\n"
+            )
+        repo = os.path.join(self.tmp, "repo")
+        subprocess.run(["git", "init", "-q", "-b", "main", repo], check=True)
+        # r1: global insteadOf + pushInsteadOf (a case seen in a real deployment)
+        git(repo, "remote", "add", "r1", "https://priv.example/org/proj.git")
+        # r2: global pushInsteadOf only (fetch stays https, push becomes ssh)
+        git(repo, "remote", "add", "r2", "https://pub.example/org/proj.git")
+        # r3: explicit pushurl — insteadOf applies, pushInsteadOf does NOT
+        git(repo, "remote", "add", "r3", "https://pub.example/org/fetch.git")
+        git(repo, "remote", "set-url", "--push", "r3", "https://pub.example/org/push.git")
+        # r4: local longer insteadOf vs shorter pushInsteadOf (pushInsteadOf still wins on push)
+        git(repo, "config", "url.ssh://i-long/.insteadOf", "https://mix.example/sub/")
+        git(repo, "config", "url.ssh://p-short/.pushInsteadOf", "https://mix.example/")
+        git(repo, "remote", "add", "r4", "https://mix.example/sub/repo.git")
+        # r5: same-length tiebreak (first rule wins)
+        git(repo, "config", "url.ssh://first/.insteadOf", "https://tie.example/")
+        git(repo, "config", "url.ssh://second/.insteadOf", "https://tie.example/")
+        git(repo, "remote", "add", "r5", "https://tie.example/repo.git")
+        # Direct URL in branch.*.pushremote
+        git(repo, "config", "branch.main.pushremote", "https://direct.example/repo.git")
+
+        got_map = tk.fast_remote_urls(repo)
+        want_map = self._git_urls(repo)
+        self.assertIsNotNone(got_map)
+        self.assertEqual(got_map, want_map)
+        self.assertEqual(got_map["r1"], (["git@priv.example:org/proj.git"], ["git@priv.example:org/proj.git"]))
+        self.assertEqual(got_map["r2"], (["https://pub.example/org/proj.git"], ["git@pub.example:org/proj.git"]))
+        self.assertEqual(got_map["r3"], (["https://pub.example/org/fetch.git"], ["https://pub.example/org/push.git"]))
+        self.assertEqual(got_map["r4"], (["ssh://i-long/repo.git"], ["ssh://p-short/sub/repo.git"]))
+        self.assertEqual(got_map["r5"], (["ssh://first/repo.git"], ["ssh://first/repo.git"]))
+        self.assertEqual(tk.fast_push_urls(repo), reckoning.push_urls(repo))
+
+    def test_falls_back_on_worktree_remote_include_and_git_env(self):
+        work, _ = make_repo(self.tmp, "wtbase")
+        # 1. Normal repo uses fast path
+        self.assertIsNotNone(tk.fast_remote_urls(work))
+
+        # 2. Linked worktree (.git is a file) falls back to git (returns None)
+        wt = os.path.join(self.tmp, "linked-wt")
+        git(work, "worktree", "add", "-q", "-b", "wtbranch", wt)
+        self.assertIsNone(tk.fast_remote_urls(wt))
+        self.assertIsNone(tk.fast_push_urls(wt))
+
+        # 3. GIT_CONFIG_GLOBAL env override falls back to git
+        os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        self.assertIsNone(tk.fast_remote_urls(work))
+        os.environ.pop("GIT_CONFIG_GLOBAL")
+
+        # 4. Global includeIf whose target defines [url "..."] falls back to git
+        with open(os.path.join(self.fake_home, ".gitconfig-urls"), "w") as fh:
+            fh.write('[url "git@other.example:"]\n\tinsteadOf = https://other.example/\n')
+        with open(os.path.join(self.fake_home, ".gitconfig"), "w") as fh:
+            fh.write('[include]\n\tpath = ~/.gitconfig-urls\n')
+        tk._GLOBAL_GIT_CACHE["stamp"] = None
+        self.assertIsNone(tk.fast_remote_urls(work))
+
+        # 5. Local [include] in .git/config falls back to git
+        os.unlink(os.path.join(self.fake_home, ".gitconfig"))
+        tk._GLOBAL_GIT_CACHE["stamp"] = None
+        self.assertIsNotNone(tk.fast_remote_urls(work))
+        with open(os.path.join(work, ".git", "config"), "a") as fh:
+            fh.write("\n[include]\n\tpath = extra.cfg\n")
+        self.assertIsNone(tk.fast_remote_urls(work))

@@ -18,6 +18,10 @@
     path = "README.md"
     from = "Dispatch/README.md"       # relative to the publish dir; or text = "..."
 
+    [[rendered]]                      # an in-tree render of another in-tree source file
+    path = "docs/catalogue.html"
+    source = "docs/catalogue.json"    # cold read marks & dedupes render findings against source
+
     [[allow]]                         # one accepted scanner hit, bound to the file's content
     path = "tests/test_x.py"
     sha256 = "<sha256 of the exported file>"
@@ -42,7 +46,7 @@ except ImportError:  # pragma: no cover
 
 DEFAULT_MAX_BYTES = 1 << 20
 _KNOWN = {"repo", "public_remote", "require_gitleaks", "max_file_bytes", "include", "exclude",
-          "binaries", "smoke", "replace", "generate", "allow"}
+          "binaries", "smoke", "replace", "generate", "rendered", "allow"}
 _HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 
 
@@ -126,6 +130,10 @@ class Manifest:
             raise PublishError("smoke must be a list of strings")
         self.replace = [self._replace(r) for r in self._tables(data, "replace")]
         self.generate = [self._generate(g) for g in self._tables(data, "generate")]
+        self.rendered: Dict[str, str] = {}
+        for item in self._tables(data, "rendered"):
+            rel, src = self._rendered(item)
+            self.rendered[rel] = src
         self.allow = [self._allow(a) for a in self._tables(data, "allow")]
 
     @staticmethod
@@ -161,6 +169,16 @@ class Manifest:
         return {"path": rel, "content": content}
 
     @staticmethod
+    def _rendered(rule: Dict):
+        if set(rule) != {"path", "source"}:
+            raise PublishError("[[rendered]] needs exactly path and source: %r" % rule)
+        rel = _safe_rel(rule.get("path"), "[[rendered]]")
+        src = _safe_rel(rule.get("source"), "[[rendered]]")
+        if rel == src:
+            raise PublishError("[[rendered]] path and source must differ: %r" % rel)
+        return rel, src
+
+    @staticmethod
     def _allow(rule: Dict) -> Dict:
         if set(rule) - {"path", "sha256", "class", "match", "reason"}:
             raise PublishError("[[allow]] unknown field: %r" % rule)
@@ -175,6 +193,10 @@ class Manifest:
     def selected(self, rel: str) -> bool:
         """Default-deny: included AND not excluded. Exclude always wins."""
         return self.include.match(rel) and not self.exclude.match(rel)
+
+    def covered(self, rel: str) -> bool:
+        """Every file in the source commit must be a recorded decision: in include OR exclude."""
+        return self.include.match(rel) or self.exclude.match(rel)
 
 
 def load(repo: str, publish_dir: str) -> Manifest:

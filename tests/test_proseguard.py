@@ -1,4 +1,6 @@
-"""The private-text guard: board prose never reaches Lodestar's github.com history (ruling 5).
+"""The private-text guard: forbidden paths, private markers, untracked projects and malformed
+journal JSON are refused; loop prose and journal notes are permitted under private repo rules
+(ruling 5 prose refusal retired 2026-11-30).
 
 Every work-looking string below is synthetic (example names, made-up ids)."""
 
@@ -153,11 +155,14 @@ class ViolationsTest(GuardBase):
         self.write("loops/alpha.md", LOOP + "prose\n")
         self.write("journal/d/1.json", json.dumps({"note": "x"}))
         self.write("loops/beta.md", LOOP.replace("alpha", "beta") + proseguard.pointer("beta"))
+        self.write("journal/d/bad.json", "{not valid json")
         found = dict(proseguard.violations(
-            self.repo, ["loops/alpha.md", "journal/d/1.json", "loops/beta.md"]))
-        self.assertIn("loops/alpha.md", found)
-        self.assertIn("journal/d/1.json", found)
+            self.repo, ["loops/alpha.md", "journal/d/1.json", "loops/beta.md",
+                        "journal/d/bad.json"]))
+        self.assertNotIn("loops/alpha.md", found)
+        self.assertNotIn("journal/d/1.json", found)
         self.assertNotIn("loops/beta.md", found)
+        self.assertIn("journal/d/bad.json", found)
 
     def test_forbidden_paths(self):
         for rel in ("conversations/x.md", "handoffs/SOLO_HANDOFF_1.md", ".consult/transcript.md",
@@ -202,15 +207,17 @@ class HookTest(GuardBase):
         return subprocess.run([sys.executable, script, "--staged"], cwd=self.repo,
                               capture_output=True, text=True)
 
-    def test_the_hook_refuses_staged_prose_and_passes_a_clean_commit(self):
+    def test_the_hook_accepts_staged_prose_and_refuses_forbidden_paths(self):
         self.write("loops/alpha.md", LOOP + "prose\n")
-        git(self.repo, "add", "loops/alpha.md")
+        self.write("journal/d/1.json", json.dumps({"loop": "alpha", "note": "met about deck"}) + "\n")
+        git(self.repo, "add", "loops/alpha.md", "journal/d/1.json")
+        self.assertEqual(self.hook().returncode, 0)
+        self.write("handoffs/h.md", "handoff\n")
+        git(self.repo, "add", "handoffs/h.md")
         refused = self.hook()
         self.assertEqual(refused.returncode, 1)
-        self.assertIn("loops/alpha.md", refused.stderr)
-        proseguard.fix(self.repo, ["loops/alpha.md"])
-        git(self.repo, "add", "loops/alpha.md")
-        self.assertEqual(self.hook().returncode, 0)
+        self.assertIn("handoffs/h.md", refused.stderr)
+        self.assertNotIn("ruling 5", refused.stderr)
 
     def test_the_hook_ignores_other_repos(self):
         other = os.path.join(self.d, "Other")
@@ -306,11 +313,13 @@ class ReviewCounterexamplesTest(GuardBase):
         self.assertEqual(set(found), {"journal/d/a.json", "journal/d/b.json"})
 
     def test_a_pointer_carrying_prose_in_its_path_is_not_a_pointer(self):
-        self.write("loops/alpha.md", LOOP + proseguard.POINTER_PREFIX + "Secret_launch_Friday\n")
-        self.assertTrue(proseguard.violations(self.repo, ["loops/alpha.md"]))
+        self.assertFalse(proseguard.is_clean_body(
+            proseguard.POINTER_PREFIX + "Secret_launch_Friday\n", "alpha"))
 
-    def test_a_loop_renamed_into_a_subdirectory_keeps_the_shape_rule(self):
+    def test_a_loop_in_a_subdirectory_allows_prose_but_still_refuses_markers(self):
         self.write("loops/archive/x.md", LOOP + "prose\n")
+        self.assertEqual(proseguard.violations(self.repo, ["loops/archive/x.md"]), [])
+        self.write("loops/archive/x.md", LOOP + "from %s\n" % FAKE_ADDRESS)
         self.assertTrue(proseguard.violations(self.repo, ["loops/archive/x.md"]))
 
     def test_a_marker_in_a_filename_is_refused(self):
@@ -327,11 +336,14 @@ class ReviewCounterexamplesTest(GuardBase):
         self.assertEqual(proseguard.outgoing_violations(self.repo), [])
         self.write("loops/alpha.md", LOOP + "prose\n")
         self.commit_all("touch alpha", "--no-verify")
+        self.assertEqual(proseguard.outgoing_violations(self.repo), [])
+        self.write("handoffs/h.md", "handoff\n")
+        self.commit_all("add handoff", "--no-verify")
         self.write("BOARD.md", "y\n")
         self.commit_all("met %s" % FAKE_ADDRESS)
         found = proseguard.outgoing_violations(self.repo)
         whats = " ".join(w for w, _ in found)
-        self.assertIn("loops/alpha.md", whats)
+        self.assertIn("handoffs/h.md", whats)
         self.assertIn("<message>", whats)
 
     def test_a_shorter_hand_edit_is_kept_not_silently_dropped(self):

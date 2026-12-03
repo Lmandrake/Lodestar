@@ -18,6 +18,7 @@ from lib import gitutil, machine, registry, repopause, skillclone
 
 from tests.test_sync import SweepTest, git
 from tests import needs_private, real_home_key, real_key  # noqa: E402
+from tests import deployment_tests
 
 
 class SendReceiveTest(SweepTest):
@@ -261,6 +262,7 @@ class TestRegistry(SendReceiveTest):
                          os.path.expanduser("~/dev/RimMaster"))
 
     @needs_private("sync/registry.md", "sync/private-store.json")
+    @deployment_tests.this_fleet_role('home')
     def test_the_real_registry_keeps_private_host_repos_off_home(self):
         from lib import boundary
         real = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -356,14 +358,15 @@ class TestAdoptBeforeClone(SendReceiveTest):
         self.assertFalse(os.path.exists(os.path.join(self.dev, "RimMaster")))
         self.assertIn("2 checkouts", " ".join(self.actions("clones")))
 
-    def test_discover_lists_unregistered_checkouts_and_names_twins(self):
-        self.checkout("Rimworld")
-        other = os.path.join(self.dev, "Loose")
-        subprocess.run(["git", "init", "-q", other], check=True)
-        self.set_registry([{"name": "RimMaster", "path": os.path.join(self.dev, "RimMaster")}])
-        found = dict((os.path.basename(path), note) for path, _, note in sync_cmd.discover())
-        self.assertEqual(set(found), {"Rimworld", "Loose"})
-        self.assertIn("RimMaster", found["Rimworld"])
+    # `test_discover_lists_unregistered_checkouts_and_names_twins` went with `sync.py
+    # --discover` on 2026-11-18 (owner's ruling; the reasoning is at `discover`'s former
+    # location in bin/sync.py). Deleted with the feature rather than weakened: a test kept
+    # alive against a retired capability is how the capability comes back.
+    #
+    # The guards it shared a fixture with are the ones that mattered and they are still here,
+    # immediately above: `test_dry_run_reports_the_adoption_and_writes_nothing` and
+    # `test_two_candidate_checkouts_are_refused_not_guessed`. Both start from a registry row
+    # and ask where that repo is, which is the distinction that retired discovery.
 
 
 class TestLockPolicy(SendReceiveTest):

@@ -1,7 +1,6 @@
 {
  "_comment": "The demo fleet's own deployment, invented for bin/demo_fleet.py --tour. Nothing here resolves to the machine running the demo.",
  "owner_name": "Demo Owner",
- "dev_root": "@HOMEDIR@/dev",
  "checkout_root": "@HOMEDIR@/checkout",
  "logs_dir": "@HOMEDIR@/logs",
  "apps_dir": "@HOMEDIR@/Applications",

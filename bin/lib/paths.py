@@ -26,9 +26,70 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _DEFAULT_ROOT = os.path.dirname(os.path.dirname(_HERE))  # bin/lib -> bin -> repo
 _DEFAULT_STATE = "~/dev/.lodestar"
 
+DATA_ROOT_ENV = "LODESTAR_DATA_ROOT"
+DATA_ROOT_POINTER_ENV = "LODESTAR_DATA_ROOT_POINTER"
+DATA_ROOT_POINTER = "~/.config/lodestar/data-root"
+
 
 def root() -> str:
+    """Code and template repository root (`bin/`, `tests/`, `docs/`, job templates)."""
     return os.environ.get("LODESTAR_ROOT") or _DEFAULT_ROOT
+
+
+def data_root_pointer_file() -> str:
+    """Machine-local pointer file naming the personal/board data root.
+
+    Overridable via `LODESTAR_DATA_ROOT_POINTER` for tests. Background schedulers
+    (LaunchAgents, systemd) do not inherit shell environment exports, so a split install
+    records its data root here.
+    """
+    return os.path.expanduser(os.environ.get(DATA_ROOT_POINTER_ENV) or DATA_ROOT_POINTER)
+
+
+def _read_data_root_pointer(path: str) -> str:
+    """First non-empty, non-comment line from a pointer file, expanded, or '' if absent."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for raw in handle:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                return os.path.abspath(os.path.expanduser(line))
+    except OSError:
+        return ""
+    return ""
+
+
+def data_root() -> str:
+    """Root of this deployment's personal/board data repository.
+
+    Distinct from `root()` so an installation can track an unmodified upstream code clone
+    while keeping its own fleet configuration, tickets, journal, priority state, and Claude
+    sources in a separate private git repository.
+
+    Resolution order:
+      1. `LODESTAR_DATA_ROOT` env var (expanded and normalized).
+      2. Machine-local pointer file (`~/.config/lodestar/data-root`, or
+         `LODESTAR_DATA_ROOT_POINTER` in tests): first non-empty non-comment line, expanded.
+         Ignored when `LODESTAR_ROOT` is set and neither data-root env var is set, so
+         sandboxed tests using `LODESTAR_ROOT` never leak into a live machine's pointer file.
+      3. Transition fallback: `root()`, keeping single-repo checkouts unchanged.
+    """
+    env_root = (os.environ.get(DATA_ROOT_ENV) or "").strip()
+    if env_root:
+        return os.path.abspath(os.path.expanduser(env_root))
+    explicit_pointer = (os.environ.get(DATA_ROOT_POINTER_ENV) or "").strip()
+    if explicit_pointer:
+        pointed = _read_data_root_pointer(os.path.expanduser(explicit_pointer))
+        if pointed:
+            return pointed
+        return root()
+    if os.environ.get("LODESTAR_ROOT"):
+        return root()
+    pointed = _read_data_root_pointer(os.path.expanduser(DATA_ROOT_POINTER))
+    if pointed:
+        return pointed
+    return root()
 
 
 def state_dir() -> str:
@@ -48,7 +109,7 @@ def state_file(*parts: str) -> str:
 
 
 def loops_dir() -> str:
-    """The retired loop archive. Kept so a reader can still find the 91 closed files.
+    """Where the retired loop archive was. The 91 closed files are deleted; git history holds them.
 
     The loop concept was retired 2026-11-10 (design/plans/2026-11-10-retire-loops.md) and
     `lib/loops.py` is gone. Nothing in the running system reads this directory: `loops` also
@@ -56,23 +117,53 @@ def loops_dir() -> str:
     can add to or amend the archive. `loop_file` went with the library -- there is no longer a
     caller that addresses one loop by id.
     """
-    return os.path.join(root(), "loops")
+    return os.path.join(data_root(), "loops")
 
 
 def journal_dir() -> str:
-    return os.path.join(root(), "journal")
+    return os.path.join(data_root(), "journal")
 
 
 def machines_file() -> str:
-    return os.path.join(root(), "machines.md")
+    return os.path.join(data_root(), "machines.md")
 
 
 def registry_file() -> str:
-    return os.path.join(root(), "sync", "registry.md")
+    return os.path.join(data_root(), "sync", "registry.md")
+
+
+def remotes_file() -> str:
+    """Declared repository remote URLs, beside the fleet registry."""
+    return os.path.join(data_root(), "sync", "remotes.md")
+
+
+def ticket_homes_file() -> str:
+    """Project-to-ticket-store routing table."""
+    return os.path.join(data_root(), "sync", "ticket-homes.md")
+
+
+def tickets_dir() -> str:
+    """Board-hosted work items."""
+    return os.path.join(data_root(), "tickets")
+
+
+def priority_dir() -> str:
+    """Beacons, routing tables, watch lists, and Bearing state."""
+    return os.path.join(data_root(), "priority")
+
+
+def bearing_status_dir() -> str:
+    """Per-machine Bearing cycle status receipts."""
+    return os.path.join(data_root(), "sync", "bearing-status")
+
+
+def untracked_scope_file() -> str:
+    """Board-level untracked scope declarations."""
+    return os.path.join(data_root(), "untracked-scope.json")
 
 
 def board_file() -> str:
-    return os.path.join(root(), "BOARD.md")
+    return os.path.join(data_root(), "BOARD.md")
 
 
 def tombstones_file() -> str:
@@ -86,7 +177,7 @@ def tombstones_file() -> str:
     exactly when a column cannot help. Appends never contradict each other, so merging this
     file is always safe.
     """
-    return os.path.join(root(), "sync", "tombstones.md")
+    return os.path.join(data_root(), "sync", "tombstones.md")
 
 
 def plans_file() -> str:
@@ -104,7 +195,7 @@ def plans_file() -> str:
     rather than an edit to the plan row, or recording it would rewrite a line another machine
     may also be rewriting.
     """
-    return os.path.join(root(), "sync", "plans.md")
+    return os.path.join(data_root(), "sync", "plans.md")
 
 
 def approvals_file() -> str:
@@ -115,7 +206,7 @@ def approvals_file() -> str:
     identities or dispositions change, while leaving it valid across an unrelated journal or
     board commit.
     """
-    return os.path.join(root(), "sync", "approvals.md")
+    return os.path.join(data_root(), "sync", "approvals.md")
 
 
 def lifecycle_transitions_file() -> str:
@@ -179,7 +270,7 @@ def lifecycle_receipts_dir() -> str:
       bytes every sweep, commit a file on every pass for ever, and keep Lodestar from passing
       the sweep's own quiescence gate. Same trap `claudestatusline.receipt_path` records.
     """
-    return os.path.join(root(), "sync", "lifecycle-receipts")
+    return os.path.join(data_root(), "sync", "lifecycle-receipts")
 
 
 def lifecycle_receipt_file(machine_key: str) -> str:
@@ -243,7 +334,7 @@ def managed_instances_file() -> str:
 
 def sync_report_file() -> str:
     """Machine-local sync health. Gitignored per decision D-D."""
-    return os.path.join(root(), "SYNC.md")
+    return os.path.join(data_root(), "SYNC.md")
 
 
 def sync_status_file() -> str:
@@ -296,7 +387,7 @@ def clone_attempts_file() -> str:
 
 def pause_sentinel() -> str:
     """Kill switch for unattended runs (RUNTIME_BRIDGE.md rail 4)."""
-    return os.path.join(root(), "PAUSE")
+    return os.path.join(data_root(), "PAUSE")
 
 
 def airlock_dir() -> str:
@@ -305,7 +396,7 @@ def airlock_dir() -> str:
     Unlike SYNC.md, this is deliberately shared rather than per-machine: the whole point
     is that what one runtime deposits, the other picks up.
     """
-    return os.path.join(root(), "airlock")
+    return os.path.join(data_root(), "airlock")
 
 
 def captures_dir() -> str:
@@ -315,7 +406,7 @@ def captures_dir() -> str:
 
 def claude_dir() -> str:
     """The repo's mirror of ~/.claude."""
-    return os.path.join(root(), "claude")
+    return os.path.join(data_root(), "claude")
 
 
 def claude_adopt_dir(key: str) -> str:
@@ -398,3 +489,49 @@ def command_lease_file() -> str:
 def ensure_dir(path: str) -> str:
     os.makedirs(path, exist_ok=True)
     return path
+
+
+def project_roots(fallback: str = "") -> list:
+    """Every directory this deployment keeps projects in, derived from the registry's own rows.
+
+    🔴 **`dev_root` IS RETIRED** (owner's ruling, 2026-11-18: *"I would actually like to totally
+    retire it, not have it as an optional convenience... Make it entirely flexible for path,
+    period."*). No config value names a parent directory, so there is nothing to point at the
+    wrong tree and nothing to forget to set.
+
+    A registry row already carries an arbitrary absolute `Path`, so the set of directories worth
+    scanning is `{dirname(realpath(expanduser(row.path)))}`. Measured against the live registry,
+    2026-11-18: exactly two parents (80 rows under one, 1 under another), so the owner's answer
+    is identical BY CONSTRUCTION, and a second person whose projects sit at four unrelated
+    parents gets all four with no configuration at all.
+
+    🔴 **FOR READ PATHS THAT MAY NOT RAISE.** Several callers cannot report a failure --
+    `untracked.specs()` is reached from `registry.entries()` and may never raise,
+    `gitscan.repos()` answers `[]` on any OSError, `stopping.gather()` feeds the shutdown rail.
+    So an unreadable registry yields `[fallback]` when a `fallback` is given and `[]` when it is
+    not. A caller that must tell "could not look" from "looked and found none" calls
+    `skillclone.scan_roots()`, which returns that distinction as a status.
+
+    Read with `mdtable` directly rather than `registry.entries()`: that filters untracked rows
+    through `lib/untracked.py`, which calls this, and the pair would recurse.
+    """
+    try:
+        from . import mdtable  # noqa: PLC0415 - lazy: mdtable is cheap but keep the cycle out
+    except ImportError:  # pragma: no cover - direct execution from bin/
+        import mdtable  # type: ignore
+    try:
+        with open(registry_file(), encoding="utf-8") as handle:
+            rows = mdtable.parse(handle.read())
+    except (OSError, ValueError):
+        return [os.path.expanduser(fallback)] if fallback else []
+    found = []
+    for row in rows:
+        raw = (row.get("path") or "").strip().strip("`")
+        if not raw:
+            continue
+        parent = os.path.dirname(os.path.realpath(os.path.expanduser(raw)))
+        if parent and parent != "/" and parent not in found:
+            found.append(parent)
+    if not found and fallback:
+        return [os.path.expanduser(fallback)]
+    return sorted(found)

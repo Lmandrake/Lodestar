@@ -1,0 +1,52 @@
+{
+  "_comment": "THIS deployment's identity, read by bin/lib/deployment.py. Data, never written into code that runs. A person installing Lodestar copies this file to sync/deployment.json, edits it and machines.md, and changes no code. Every value is a fact about one installation: who owns it, where its trees are, which interpreter its jobs run, which accounts its services use. A missing value fails loudly by name -- there is no fallback, because a guessed home path or a guessed account id is worse than a refusal. Run `python3 bin/install_preflight.py` after editing: it names every value this install still owes.",
+
+  "owner_name": "Your Name",
+
+  "_roots_comment": "Trees this deployment keeps, as the owner's shell spells them. There is no `dev_root`: a project is tracked wherever it lives, and where to scan is derived from the parents sync/registry.md's own rows name. `checkout_root` holds third-party clones only. The agent-storage root is per MACHINE, so it stays in machines.md's Storage column, not here.",
+  "checkout_root": "~/checkout",
+  "logs_dir": "~/Library/Logs",
+  "apps_dir": "~/Applications",
+
+  "_interpreters_comment": "Named interpreters, by the job that needs one. `pinned` is this machine's one managed python (design/specs/PYTHON_INTERPRETER_POLICY.md); the others are sibling-repo venvs that can reach a service this one cannot. A name absent here fails by name rather than falling back to PATH.",
+  "interpreters": {
+    "pinned": "~/PATH/TO/YOUR/PINNED/python",
+    "graph": "~/dev/MicrosoftGraphAccess/.venv/bin/python",
+    "graph3": "~/dev/MicrosoftGraphAccess/.venv/bin/python3",
+    "slack": "~/dev/SlackMaster/.venv/bin/python",
+    "slack3": "~/dev/SlackMaster/.venv/bin/python3",
+    "lodestar_venv": "~/dev/Lodestar/.venv/bin/python"
+  },
+
+  "_sibling_repos_comment": "Sibling checkouts Lodestar reaches into, by ROLE name -- never by the repo's own name, which is this deployment's choice (your knowledge graph is not called what anyone else's is, and the key would be a project literal in code). The role says what Lodestar needs it FOR; the value is wherever you keep it. Absence is reported BY NAME (bin/install_preflight.py), never crashed on and never silently treated as empty; bin/clone_siblings.py clones what is missing.",
+  "sibling_repos": {
+    "mail": "~/dev/YOUR-MAIL-REPO",
+    "machinist": "~/dev/YOUR-MACHINE-CONFIG-REPO",
+    "graphaccess": "~/dev/YOUR-M365-GRAPH-REPO",
+    "slackmaster": "~/dev/YOUR-SLACK-REPO",
+    "knowledge_graph": "~/dev/YOUR-KNOWLEDGE-GRAPH-REPO",
+    "workflows": "~/dev/YOUR-WORKFLOWS-REPO",
+    "filing": "~/dev/YOUR-FILING-REPO",
+    "personalcomms": "~/dev/YOUR-PERSONAL-COMMS-REPO"
+  },
+
+  "_m365_comment": "This deployment's Microsoft 365 app registration. A tenant id is an organisation and a client id is an app registration: both belong to one account, and a second person in the same tenant still needs his own consent. Both are UUIDs, from your own Entra app registration.",
+  "m365": {
+    "client_id": "YOUR-M365-CLIENT-ID",
+    "tenant_id": "YOUR-M365-TENANT-ID"
+  },
+
+  "_github_comment": "Your public GitHub identity. 🔴 `noreply` must carry YOUR NUMERIC USER ID, in the form <id>+<handle>@users.noreply.github.com: the same address WITHOUT the numeric id prefix belongs to a DIFFERENT PERSON. Find your id at https://api.github.com/users/<handle> (the `id` field). `board_repo` is where this board's issues live.",
+  "github": {
+    "handle": "your-github-handle",
+    "noreply": "0000000+your-github-handle@users.noreply.github.com",
+    "board_repo": "your-github-handle/Lodestar",
+    "ssh_template": "git@github.com:your-github-handle/%s.git"
+  },
+
+  "_slack_comment": "The workspace Lodestar reads and posts to, and your own user id there (the DM target -- never a dynamic recipient). Both are Slack ids, not names: a team id starts with T, a user id with U.",
+  "slack": {
+    "team": "YOUR-SLACK-TEAM-ID",
+    "dm_user": "YOUR-SLACK-USER-ID"
+  }
+}

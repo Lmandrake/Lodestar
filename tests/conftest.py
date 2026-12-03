@@ -54,32 +54,67 @@ if os.path.isfile(_HANDOFF_TOOL) and "handoff" not in sys.modules:
     _spec.loader.exec_module(_mod)                # itself indirectly, and a half-built entry is
                                                   # still better than a second copy
 
+def _isolate_env_path(env_key, auto_marker, prefix, filename=None):
+    """Ensure `env_key` points to a throwaway path, and give each pytest-xdist worker its own
+    temp path rather than colliding on the controller process's auto-created file."""
+    worker = os.environ.get("PYTEST_XDIST_WORKER") or ""
+    cur = (os.environ.get(env_key) or "").strip()
+    auto_owner = os.environ.get(auto_marker)
+    need_fresh = (not cur) or (worker and auto_owner is not None and auto_owner != worker)
+    if need_fresh:
+        tag = ("%s%s-" % (prefix, worker)) if worker else prefix
+        d = tempfile.mkdtemp(prefix=tag)
+        os.environ[env_key] = os.path.join(d, filename) if filename else d
+        os.environ[auto_marker] = worker
+    return os.environ[env_key]
+
+
+def _assert_not_live_state_path(path_value, env_key="LODESTAR_STATE_DB"):
+    """Refuse to run tests against the machine's live `~/dev/.lodestar/` state directory."""
+    live_dir = os.path.realpath(os.path.join(os.path.expanduser("~"), "dev", ".lodestar"))
+    real = os.path.realpath(os.path.expanduser(path_value))
+    if real == live_dir or real.startswith(live_dir + os.sep):
+        raise RuntimeError(
+            "REFUSED: %s points into live state dir %s (%s); tests must never write live state"
+            % (env_key, live_dir, path_value)
+        )
+
+
 #: Launchers that raise windows or drive the UI. axprobe `--press`/AXRaise and the M365 reconnect
 #: script both touch the screen (bin/lib/sense.py), so they are refused too.
 # LODE-20: handoff.py --wake/--check read the drafts ledger and a personal mailbox; no test reads
 # real mail or the machine's live state (tests/test_handoff_drafts.py injects fixtures).
 os.environ["LODESTAR_HANDOFF_DRAFTS"] = "off"
+
+# The machine-local state store (bin/lib/statestore.py): must NEVER point at live
+# ~/dev/.lodestar/lodestar.db under direct `pytest` or `pytest -n N` (each xdist worker gets
+# its own temp SQLite DB). Ticket LODESTAR_PARALLELISE_TEST_SUITE_SAME_ASSERTIONS_FASTER.
+_assert_not_live_state_path(
+    _isolate_env_path("LODESTAR_STATE_DB", "_LODESTAR_TEST_AUTO_DB", "lodestar-db-", "test.db"),
+    "LODESTAR_STATE_DB",
+)
+
 # The machine-wide sweep/Tender lock (bin/lib/sweeplock.py): a test that forgets to isolate it
 # must never queue behind, or block, the live hourly sweep on ~/dev/.lodestar/sweep.lock.
-if not os.environ.get("LODESTAR_SWEEP_LOCK"):
-    import tempfile as _tempfile
-    os.environ["LODESTAR_SWEEP_LOCK"] = os.path.join(
-        _tempfile.mkdtemp(prefix="lodestar-sweeplock-"), "sweep.lock")
+_assert_not_live_state_path(
+    _isolate_env_path(
+        "LODESTAR_SWEEP_LOCK", "_LODESTAR_TEST_AUTO_LOCK", "lodestar-sweeplock-", "sweep.lock"
+    ),
+    "LODESTAR_SWEEP_LOCK",
+)
 
 # Peer nudge (bin/lib/peernudge.py): no test ever ssh-es the other Mac or spawns a sender.
 os.environ["LODESTAR_PEER_NUDGE"] = "off"
 
 # Synced press tombstones (bin/lib/tombstone.py): no test reads or writes the live store.
-if not os.environ.get("LODESTAR_TOMBSTONE_ROOT"):
-    import tempfile as _tempfile
-    os.environ["LODESTAR_TOMBSTONE_ROOT"] = _tempfile.mkdtemp(prefix="lodestar-tombstones-")
+_isolate_env_path("LODESTAR_TOMBSTONE_ROOT", "_LODESTAR_TEST_AUTO_TOMBSTONE", "lodestar-tombstones-")
 
 # Untracked-project markers (bin/lib/untracked.py): no test sees the live machine's markers.
 # A test that exercises them points LODESTAR_UNTRACKED_ROOT at its own fixture tree.
-if not os.environ.get("LODESTAR_UNTRACKED_ROOT"):
-    import tempfile as _tempfile
-    os.environ["LODESTAR_UNTRACKED_ROOT"] = _tempfile.mkdtemp(prefix="lodestar-untracked-")
-    os.environ["LODESTAR_UNTRACKED_CACHE"] = os.path.join(os.environ["LODESTAR_UNTRACKED_ROOT"], "cache.json")
+_untracked_root = _isolate_env_path(
+    "LODESTAR_UNTRACKED_ROOT", "_LODESTAR_TEST_AUTO_UNTRACKED", "lodestar-untracked-"
+)
+os.environ["LODESTAR_UNTRACKED_CACHE"] = os.path.join(_untracked_root, "cache.json")
 
 GUI_COMMANDS = frozenset({"open", "osascript", "axprobe", "m365-reconnect.sh", "cliclick"})
 _SHELL_HEAD = re.compile(r"(?:^|[;&|(]\s*|\$\(\s*)(?:\S*/)?(open|osascript|axprobe|m365-reconnect\.sh|cliclick)(?=\s|$)")

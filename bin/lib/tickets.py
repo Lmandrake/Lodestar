@@ -37,7 +37,11 @@ import json
 import os
 import re
 import secrets
+import shlex
+import shutil
 import subprocess
+import sys
+import time
 from datetime import datetime, timedelta
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
@@ -54,14 +58,14 @@ try:
 except ImportError:  # pragma: no cover
     import ticketname  # type: ignore
 
-TYPES = ("build", "bug", "repair", "action", "note")
+TYPES = ("build", "bug", "repair", "action", "note", "design")
 STATUSES = ("proposed", "open", "active", "blocked", "done", "dropped")
 LIVE = ("open", "active", "blocked")
 TERMINAL = ("done", "dropped")
 SOURCES = ("manual", "agent", "bearing-proposed", "migrated")   # plus need:<project>, migrated:<x>
 FIELDS = ("id", "title", "project", "type", "status", "owner", "created", "updated", "due",
           "act_by", "effort", "next", "snoozed_until", "blocks", "blocked_by", "relates", "needs",
-          "requested_by", "links", "source", "check", "former_id")
+          "requested_by", "links", "source", "check", "live", "former_id")
 LINK_FIELDS = ("blocks", "blocked_by", "relates", "needs")
 ME = ("lukas", "mandrake")
 HOMES_FILE = "sync/ticket-homes.md"
@@ -106,7 +110,7 @@ class Home(NamedTuple):
 # --------------------------------------------------------------------------- homes
 
 def _root(root: Optional[str] = None) -> str:
-    return root or paths.root()
+    return root or paths.data_root()
 
 
 def homes_table(root: Optional[str] = None) -> List[Dict[str, str]]:
@@ -145,24 +149,495 @@ def _row(project: str, rows: List[Dict[str, str]], entries) -> Dict[str, str]:
     raise Refused("no ticket home declared for %r: add a row to %s" % (project, HOMES_FILE))
 
 
+_GIT_CONFIG_ENV_VARS = (
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+)
+
+_SYSTEM_GITCONFIGS = (
+    "/etc/gitconfig",
+    "/opt/homebrew/etc/gitconfig",
+    "/usr/local/etc/gitconfig",
+    "/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig",
+)
+
+_REMOTE_AFFECTING_SECTIONS = frozenset({
+    "url", "remote", "branch", "include", "includeif", "core", "extensions",
+})
+
+_SECTION_NAME_RE = re.compile(r"^[a-z0-9-]+$")
+_KEY_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9-]*$")
+
+# Cached global/system git-config rules keyed on stat fingerprints of all consulted files.
+_GLOBAL_GIT_CACHE: Dict[str, object] = {"stamp": None, "rules": None}
+
+
+def _parse_git_config_text(text: str) -> Optional[List[Tuple[str, Optional[str], str, str]]]:
+    """Parse git-config syntax into `(section_lower, subsection_or_None, key_lower, value)`.
+
+    Handles `[section]`, `[section "subsection"]`, legacy `[section.subsection]`, multi-valued
+    keys, `#`/`;` comments outside quotes, quoted segments with escapes (`\\"`, `\\\\`, `\\n`,
+    `\\t`, `\\b`), line continuations (`\\` at EOL), and bare boolean keys. Returns `None` on
+    any malformed syntax so callers fall back to real `git`.
+    """
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    entries: List[Tuple[str, Optional[str], str, str]] = []
+    cur_sec: Optional[str] = None
+    cur_sub: Optional[str] = None
+    lines = text.splitlines()
+    idx = 0
+    n = len(lines)
+    while idx < n:
+        raw = lines[idx]
+        idx += 1
+        s = raw.lstrip(" \t")
+        if not s or s[0] in ("#", ";"):
+            continue
+        if s[0] == "[":
+            # Parse section header: [section] | [section "subsection"] | [section.subsection]
+            i = 1
+            in_q = False
+            esc = False
+            end = -1
+            while i < len(s):
+                ch = s[i]
+                if in_q:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_q = False
+                else:
+                    if ch == '"':
+                        in_q = True
+                    elif ch == "]":
+                        end = i
+                        break
+                i += 1
+            if end < 0 or in_q:
+                return None
+            rest = s[end + 1:].lstrip(" \t")
+            if rest and rest[0] not in ("#", ";"):
+                return None
+            inner = s[1:end]
+            qpos = inner.find('"')
+            if qpos >= 0:
+                head = inner[:qpos]
+                if not head or head[-1] not in (" ", "\t"):
+                    return None
+                sec = head.strip(" \t").lower()
+                tail = inner[qpos:]
+                if len(tail) < 2 or tail[-1] != '"':
+                    return None
+                sub_chars: List[str] = []
+                j = 1
+                while j < len(tail) - 1:
+                    ch = tail[j]
+                    if ch == "\\" and j + 1 < len(tail) - 1:
+                        sub_chars.append(tail[j + 1])
+                        j += 2
+                    else:
+                        sub_chars.append(ch)
+                        j += 1
+                sub: Optional[str] = "".join(sub_chars)
+            elif "." in inner:
+                sec_raw, sub_raw = inner.split(".", 1)
+                sec = sec_raw.lower()
+                sub = sub_raw.lower()
+            else:
+                sec = inner.lower()
+                sub = None
+            if not _SECTION_NAME_RE.match(sec):
+                return None
+            cur_sec, cur_sub = sec, sub
+            continue
+
+        if cur_sec is None:
+            return None
+
+        # Key [= value]
+        k_end = 0
+        while k_end < len(s) and s[k_end] not in ("=", " ", "\t", "#", ";"):
+            k_end += 1
+        key_raw = s[:k_end]
+        if not _KEY_NAME_RE.match(key_raw):
+            return None
+        key = key_raw.lower()
+        rest = s[k_end:].lstrip(" \t")
+        if not rest or rest[0] in ("#", ";"):
+            entries.append((cur_sec, cur_sub, key, "true"))
+            continue
+        if rest[0] != "=":
+            return None
+
+        # Value with quotes, escapes, line continuation, and comment stripping
+        val_src = rest[1:]
+        buf: List[str] = []
+        in_q = False
+        j = 0
+        # Track trailing unquoted whitespace so quoted trailing spaces survive
+        trailing_unquoted = 0
+        # Strip leading unquoted whitespace
+        while j < len(val_src) and val_src[j] in (" ", "\t"):
+            j += 1
+        while True:
+            while j < len(val_src):
+                ch = val_src[j]
+                if ch == "\\" and j == len(val_src) - 1:
+                    # Line continuation into next line
+                    if idx >= n:
+                        return None
+                    val_src = lines[idx]
+                    idx += 1
+                    j = 0
+                    break
+                if ch == '"':
+                    in_q = not in_q
+                    trailing_unquoted = 0
+                    j += 1
+                elif ch == "\\":
+                    if j + 1 >= len(val_src):
+                        return None
+                    nxt = val_src[j + 1]
+                    if nxt == "n":
+                        buf.append("\n")
+                    elif nxt == "t":
+                        buf.append("\t")
+                    elif nxt == "b":
+                        buf.append("\b")
+                    elif nxt in ('"', "\\"):
+                        buf.append(nxt)
+                    else:
+                        return None
+                    trailing_unquoted = 0
+                    j += 2
+                elif not in_q and ch in ("#", ";"):
+                    j = len(val_src)
+                    break
+                else:
+                    buf.append(ch)
+                    if not in_q and ch in (" ", "\t"):
+                        trailing_unquoted += 1
+                    else:
+                        trailing_unquoted = 0
+                    j += 1
+            else:
+                break
+            if j == len(val_src):
+                break
+        if in_q:
+            return None
+        if trailing_unquoted:
+            del buf[-trailing_unquoted:]
+        entries.append((cur_sec, cur_sub, key, "".join(buf)))
+    return entries
+
+
+def _parse_git_config(path: str) -> Optional[List[Tuple[str, Optional[str], str, str]]]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return _parse_git_config_text(fh.read())
+    except OSError:
+        return None
+
+
+def _file_stat(path: str) -> Optional[Tuple[int, int, int]]:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _resolve_include_path(cfg_path: str, raw_path: str) -> str:
+    if raw_path.startswith("~/") or raw_path == "~":
+        return os.path.expanduser(raw_path)
+    if os.path.isabs(raw_path):
+        return raw_path
+    return os.path.join(os.path.dirname(cfg_path), raw_path)
+
+
+def _global_gitconfig_paths() -> List[str]:
+    home = os.path.expanduser("~")
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    out = list(_SYSTEM_GITCONFIGS)
+    out.append(os.path.join(xdg, "git", "config"))
+    out.append(os.path.join(home, ".gitconfig"))
+    return out
+
+
+def _load_global_git_rules() -> Optional[Tuple[List[Tuple[str, str]], List[Tuple[str, str]], List[str]]]:
+    """Read system + global `url.<base>.insteadOf`, `url.<base>.pushInsteadOf`, and
+    `remote.pushdefault` rules without spawning git.
+
+    Returns `None` (caller falls back to real `git`) when `GIT_*` config overrides are set,
+    when any config file is unparseable, when a global config defines remotes/branches, or
+    when an `[include]` / `[includeIf]` target file defines any remote-affecting section.
+    Include files that only set `[user]` / `[credential]` (e.g. per-host git identity) are
+    verified harmless and keep the fast path active.
+    """
+    if any(k in os.environ for k in _GIT_CONFIG_ENV_VARS):
+        return None
+    paths_list = _global_gitconfig_paths()
+    base_stamp = tuple((p, _file_stat(p)) for p in paths_list)
+    cached_stamp = _GLOBAL_GIT_CACHE.get("stamp")
+    if isinstance(cached_stamp, tuple) and len(cached_stamp) == 2 and cached_stamp[0] == base_stamp:
+        inc_stamp = cached_stamp[1]
+        if all(_file_stat(p) == st for p, st in inc_stamp):
+            return _GLOBAL_GIT_CACHE["rules"]  # type: ignore[return-value]
+
+    insteadof: List[Tuple[str, str]] = []
+    pushinsteadof: List[Tuple[str, str]] = []
+    pushdefaults: List[str] = []
+    inc_stats: List[Tuple[str, Optional[Tuple[int, int, int]]]] = []
+    seen_inc: set = set()
+
+    for cfg_path, st in base_stamp:
+        if st is None:
+            continue
+        entries = _parse_git_config(cfg_path)
+        if entries is None:
+            return None
+        for sec, sub, key, val in entries:
+            if sec in ("include", "includeif"):
+                if key != "path":
+                    continue
+                inc_path = _resolve_include_path(cfg_path, val)
+                if inc_path not in seen_inc:
+                    seen_inc.add(inc_path)
+                    ist = _file_stat(inc_path)
+                    inc_stats.append((inc_path, ist))
+                    if ist is not None:
+                        inc_entries = _parse_git_config(inc_path)
+                        if inc_entries is None:
+                            return None
+                        for isec, _isub, _ikey, _ival in inc_entries:
+                            if isec in _REMOTE_AFFECTING_SECTIONS:
+                                return None
+            elif sec == "url" and sub is not None:
+                if key == "insteadof" and val:
+                    insteadof.append((val, sub))
+                elif key == "pushinsteadof" and val:
+                    pushinsteadof.append((val, sub))
+            elif sec == "remote":
+                if sub is None and key == "pushdefault":
+                    if val:
+                        pushdefaults.append(val)
+                else:
+                    return None
+            elif sec == "branch" and key in ("pushremote", "remote"):
+                return None
+
+    rules = (insteadof, pushinsteadof, pushdefaults)
+    _GLOBAL_GIT_CACHE["stamp"] = (base_stamp, tuple(inc_stats))
+    _GLOBAL_GIT_CACHE["rules"] = rules
+    return rules
+
+
+def _rewrite_url(url: str, rules: Sequence[Tuple[str, str]]) -> Optional[str]:
+    """Apply git's `alias_url` longest-prefix rule (strict `>` preserves first-seen tiebreak)."""
+    best_len = -1
+    best_base: Optional[str] = None
+    for prefix, base in rules:
+        if prefix and url.startswith(prefix) and len(prefix) > best_len:
+            best_len = len(prefix)
+            best_base = base
+    if best_base is not None:
+        return best_base + url[best_len:]
+    return None
+
+
+def _fast_resolve_git(repo: str) -> Optional[Tuple[Dict[str, Tuple[List[str], List[str]]], List[str]]]:
+    """Resolve every remote's `(fetch_urls, push_urls)` and extra push-default URLs from
+    `.git/config` + global gitconfig `insteadOf`/`pushInsteadOf` rules, matching `git remote
+    get-url --all` and `git remote get-url --push --all` 100%.
+
+    Returns `None` whenever the repo requires real `git` (linked worktree / gitfile, local
+    `include`/`includeIf`, `core.worktree`, `extensions.worktreeConfig`, `GIT_*` env vars,
+    remote without `url`, or any parse error).
+    """
+    git_dir = os.path.join(repo, ".git")
+    if not os.path.isdir(git_dir):
+        return None
+    cfg_path = os.path.join(git_dir, "config")
+    if not os.path.isfile(cfg_path):
+        return None
+    global_rules = _load_global_git_rules()
+    if global_rules is None:
+        return None
+    local_entries = _parse_git_config(cfg_path)
+    if local_entries is None:
+        return None
+
+    g_instead, g_pushinstead, g_pushdefaults = global_rules
+    insteadof = list(g_instead)
+    pushinsteadof = list(g_pushinstead)
+    extra_candidates: List[str] = list(g_pushdefaults)
+    remote_order: List[str] = []
+    remote_urls: Dict[str, List[str]] = {}
+    remote_pushurls: Dict[str, List[str]] = {}
+
+    for sec, sub, key, val in local_entries:
+        if sec in ("include", "includeif"):
+            return None
+        if sec == "core" and key == "worktree":
+            return None
+        if sec == "extensions" and key == "worktreeconfig" and val.lower() not in ("false", "0", "no", "off", ""):
+            return None
+        if sec == "url" and sub is not None:
+            if key == "insteadof" and val:
+                insteadof.append((val, sub))
+            elif key == "pushinsteadof" and val:
+                pushinsteadof.append((val, sub))
+        elif sec == "remote":
+            if sub is None:
+                if key == "pushdefault" and val:
+                    extra_candidates.append(val)
+            else:
+                if sub not in remote_urls:
+                    remote_order.append(sub)
+                    remote_urls[sub] = []
+                    remote_pushurls[sub] = []
+                if key == "url" and val:
+                    remote_urls[sub].append(val)
+                elif key == "pushurl" and val:
+                    remote_pushurls[sub].append(val)
+        elif sec == "branch" and sub is not None and key in ("pushremote", "remote") and val:
+            extra_candidates.append(val)
+
+    resolved: Dict[str, Tuple[List[str], List[str]]] = {}
+    for name in remote_order:
+        raw_fetch = remote_urls[name]
+        if not raw_fetch:
+            return None
+        fetch_out = [_rewrite_url(u, insteadof) or u for u in raw_fetch]
+        raw_push = remote_pushurls[name]
+        if raw_push:
+            # Explicit pushurl: git applies insteadOf (NOT pushInsteadOf).
+            push_out = [_rewrite_url(u, insteadof) or u for u in raw_push]
+        else:
+            # Implicit pushurl from url: pushInsteadOf takes priority over insteadOf.
+            push_out = []
+            for u in raw_fetch:
+                rw = _rewrite_url(u, pushinsteadof)
+                if rw is None:
+                    rw = _rewrite_url(u, insteadof)
+                push_out.append(rw if rw is not None else u)
+        resolved[name] = (fetch_out, push_out)
+
+    remote_set = set(remote_order)
+    extra = [v for v in extra_candidates if v and v != "." and v not in remote_set]
+    return resolved, extra
+
+
+def fast_remote_urls(repo: str) -> Optional[Dict[str, Tuple[List[str], List[str]]]]:
+    """`{remote_name: (fetch_urls, push_urls)}` matching `git remote get-url`, or None on fallback."""
+    res = _fast_resolve_git(repo)
+    return res[0] if res is not None else None
+
+
+def fast_push_urls(repo: str) -> Optional[List[str]]:
+    """Every push and fetch URL of `repo` matching `reckoning.push_urls(repo)`, or None on fallback."""
+    res = _fast_resolve_git(repo)
+    if res is None:
+        return None
+    resolved, extra = res
+    urls: List[str] = []
+    for fetch_out, push_out in resolved.values():
+        urls.extend(push_out)
+        urls.extend(fetch_out)
+    urls.extend(extra)
+    return urls
+
+
+def _private_only(repo: str) -> bool:
+    try:
+        from lib import reckoning
+    except ImportError:  # pragma: no cover
+        import reckoning  # type: ignore
+    urls = fast_push_urls(repo)
+    if urls is None:
+        return reckoning.private_only(repo)
+    return bool(urls) and all(reckoning.is_private_url(u) for u in urls)
+
+
 def _is_public(repo: str) -> bool:
     try:
-        from lib import prosehome, reckoning
+        from lib import prosehome
     except ImportError:  # pragma: no cover
         import prosehome  # type: ignore
-        import reckoning  # type: ignore
     if os.path.basename(os.path.realpath(repo).rstrip(os.sep)) in prosehome.IN_REPO:
         return False
-    return not reckoning.private_only(repo)
+    return not _private_only(repo)
 
 
-def _overlay(name: str, repo: str) -> Tuple[str, str]:
+def _overlay_impl(name: str, repo: str, batch: Optional[Dict[str, object]] = None) -> Tuple[str, str]:
     """(tickets dir, private-store checkout) for a project's overlay, or Refused by name."""
     try:
-        from lib import privatestore, prosehome
+        from lib import privatestore, prosehome, reckoning, untracked
     except ImportError:  # pragma: no cover
         import privatestore  # type: ignore
         import prosehome  # type: ignore
+        import reckoning  # type: ignore
+        import untracked  # type: ignore
+    real = os.path.realpath(os.path.expanduser(repo))
+    if os.path.isdir(os.path.join(real, ".git")):
+        urls = fast_push_urls(real)
+        if urls is not None:
+            if untracked.is_untracked_path(real):
+                raise Refused("tickets for %s are withheld on this machine: "
+                              "untracked project: Lodestar keeps no record of it" % name)
+            if batch is not None and "by_path" in batch:
+                entry = batch["by_path"].get(real)  # type: ignore[attr-defined]
+                not_ours = bool(entry) and not entry.send and not entry.receive \
+                    and prosehome.NOT_OURS_MARK in entry.notes.lower()
+            else:
+                not_ours = prosehome.is_not_ours(real)
+            if not_ours:
+                raise Refused("tickets for %s are withheld on this machine: "
+                              "registry marks this repo NEVER SYNC: not ours, nothing flows in" % name)
+            leaf = os.path.basename(real.rstrip(os.sep))
+            if leaf in prosehome.IN_REPO:
+                return os.path.join(real, "tickets"), real
+            if bool(urls) and all(reckoning.is_private_url(u) for u in urls):
+                return os.path.join(real, "tickets"), real
+            if not leaf or leaf in (".", ".."):
+                raise Refused("tickets for %s are withheld on this machine: "
+                              "cannot name an overlay for %r" % (name, real))
+            # Resolve private store root at most once per all_homes() batch.
+            if batch is not None and "store" in batch:
+                top, err = batch["store"]  # type: ignore[misc]
+            else:
+                top, err = None, None
+                try:
+                    top = privatestore.root()
+                except privatestore.Unavailable as exc:
+                    err = exc
+                if batch is not None:
+                    batch["store"] = (top, err)
+            if err is not None:
+                if isinstance(err, privatestore.NoCheckout):
+                    if batch is not None and "work_machine" in batch:
+                        is_work = bool(batch["work_machine"])
+                    else:
+                        is_work = prosehome.is_work_machine()
+                        if batch is not None:
+                            batch["work_machine"] = is_work
+                    if is_work:
+                        raise Refused("tickets for %s are withheld on this machine: "
+                                      "work machine with no private store checkout (%s)" % (name, err))
+                    return os.path.join(real, "tickets"), real
+                raise Refused("tickets for %s are withheld on this machine: %s" % (name, err))
+            return os.path.join(top, prosehome.OVERLAY_DIR, leaf, "tickets"), top  # type: ignore[arg-type]
     place = prosehome.place(repo, "tickets")
     if place.where == prosehome.WITHHELD:
         raise Refused("tickets for %s are withheld on this machine: %s" % (name, place.reason))
@@ -171,20 +646,27 @@ def _overlay(name: str, repo: str) -> Tuple[str, str]:
     return place.path, privatestore.root()
 
 
-def homes_for(project: str, root: Optional[str] = None, private: bool = False,
-              _seen: Tuple[str, ...] = ()) -> List[Home]:
-    """The project's homes on this machine, primary first. `private` puts the overlay first."""
+def _overlay(name: str, repo: str) -> Tuple[str, str]:
+    """(tickets dir, private-store checkout) for a project's overlay, or Refused by name."""
+    return _overlay_impl(name, repo)
+
+
+_DEFAULT_OVERLAY = _overlay
+
+
+def _homes_for(project: str, root: Optional[str], private: bool,
+               _seen: Tuple[str, ...], rows: List[Dict[str, str]], entries,
+               batch: Optional[Dict[str, object]] = None) -> List[Home]:
     from lib import untracked
     if untracked.is_untracked_name(project) or untracked.is_untracked_path(project):
         raise Refused("untracked project: Lodestar keeps no tickets for it")
-    rows, entries = homes_table(root), _entries(root)
     r = _row(project, rows, entries)
     name, code, kind = r.get("name") or "", (r.get("code") or "").strip(), (r.get("home") or "").strip()
     if kind.startswith("redirect:"):
         target = kind.split(":", 1)[1].strip()
         if target in _seen:
             raise Refused("ticket home redirect loop at %s" % name)
-        return homes_for(target, root, private, _seen + (name,))
+        return _homes_for(target, root, private, _seen + (name,), rows, entries, batch)
     if kind in ("", "none"):
         raise Refused("%s keeps no tickets (%s): %s" % (name, HOMES_FILE, r.get("notes") or "home none"))
     if not code or not re.match(r"^[A-Z][A-Z0-9]{1,5}$", code):
@@ -196,8 +678,9 @@ def homes_for(project: str, root: Optional[str] = None, private: bool = False,
     if not os.path.isdir(os.path.join(repo, ".git")) and not os.path.isfile(os.path.join(repo, ".git")):
         raise Refused("%s has no git checkout at %s" % (name, repo))
     pid = e.repo_id or name.lower()
+    use_batch = batch is not None and _overlay is _DEFAULT_OVERLAY
     if kind == "overlay":
-        d, top = _overlay(name, repo)
+        d, top = _overlay_impl(name, repo, batch) if use_batch else _overlay(name, repo)
         return [Home(name, pid, code, "overlay", d, top, repo, _is_public(top))]
     if kind != "repo":
         raise Refused("%s: unknown ticket home %r" % (name, kind))
@@ -206,7 +689,7 @@ def homes_for(project: str, root: Optional[str] = None, private: bool = False,
     out = [primary]
     if public:
         try:
-            d, top = _overlay(name, repo)
+            d, top = _overlay_impl(name, repo, batch) if use_batch else _overlay(name, repo)
             if top != repo:
                 out.append(Home(name, pid, code, "overlay", d, top, repo, False))
         except Refused:
@@ -217,6 +700,12 @@ def homes_for(project: str, root: Optional[str] = None, private: bool = False,
             raise Refused("%s has no private overlay on this machine for a --private ticket" % name)
         out = [out[1], out[0]]
     return out
+
+
+def homes_for(project: str, root: Optional[str] = None, private: bool = False,
+              _seen: Tuple[str, ...] = ()) -> List[Home]:
+    """The project's homes on this machine, primary first. `private` puts the overlay first."""
+    return _homes_for(project, root, private, _seen, homes_table(root), _entries(root))
 
 
 HOMES_CACHE_S = 3600
@@ -269,12 +758,16 @@ def all_homes(root: Optional[str] = None, cached: bool = False) -> List[Home]:
             pass
         return homes
     out, seen = [], set()
-    for r in homes_table(root):
+    rows, entries = homes_table(root), _entries(root)
+    batch: Dict[str, object] = {
+        "by_path": {os.path.realpath(os.path.expanduser(e.path)): e for e in entries.values()},
+    }
+    for r in rows:
         kind = (r.get("home") or "").strip()
         if kind in ("", "none") or kind.startswith("redirect:"):
             continue
         try:
-            for h in homes_for(r.get("name") or "", root):
+            for h in _homes_for(r.get("name") or "", root, False, (), rows, entries, batch):
                 if h.dir not in seen:
                     seen.add(h.dir)
                     out.append(h)
@@ -429,6 +922,11 @@ def problems(t: Dict[str, str], known: Optional[Iterable[str]] = None) -> List[s
             outcome.validate_spec(t["check"])
         except ValueError as e:
             out.append("check: %s" % e)
+    if t.get("live"):
+        try:
+            parse_live_spec(t["live"])
+        except Refused as e:
+            out.append("live: %s" % e)
     if known is not None:
         known = set(known)
         for f in LINK_FIELDS:
@@ -458,6 +956,7 @@ def _git(repo: str, *args: str, timeout: int = 120, tries: int = 4) -> Tuple[int
         # confirmed by calling it).
         raise ValueError("tries must be at least 1 (got %r): a zero-attempt git call has no "
                          "result to return" % tries)
+    rc, out, err = 1, "", ""
     for i in range(tries):
         rc, out, err = gitutil.run(repo, *args, timeout=timeout)
         if rc == 0 or not any(m in err for m in _TRANSIENT) or i == tries - 1:
@@ -846,19 +1345,34 @@ _MOVES = {"proposed": ("open", "dropped"),
 
 def move(tid: str, status: str, said: str = "", why: str = "", root: Optional[str] = None,
          push: bool = True, evidence: str = "",
-         expect_version: str = "") -> Tuple[Dict[str, str], str]:
+         expect_version: str = "", live: Optional[str] = None) -> Tuple[Dict[str, str], str]:
     t, _ = find(tid, root)
     cur = t.get("status")
     if status not in STATUSES:
         raise Refused("status %r not in %s" % (status, "/".join(STATUSES)))
-    if status == cur:
+    live_spec: Optional[str] = None
+    live_detail = ""
+    if live is not None:
+        if status != "done":
+            raise Refused("--live is only valid when closing a ticket as done")
+        parsed = parse_live_spec(live)
+        ok, live_detail = check_live_spec(live)
+        if not ok:
+            raise Refused("live check failed for %s: %s" % (tid, live_detail))
+        live_spec = str(parsed["raw"])
+    if status == cur and live_spec is None:
         return t, "unchanged"
-    if status not in _MOVES.get(cur, ()):
+    if status != cur and status not in _MOVES.get(cur, ()):
         raise Refused("%s is %s; it cannot move to %s (allowed: %s)" % (
             tid, cur, status, ", ".join(_MOVES.get(cur, ()))))
     reason = ("said: " + said.strip()) if said.strip() else (
         "evidence: " + evidence.strip() if evidence.strip() else why.strip())
+    if live_spec is not None:
+        live_note = "live: " + live_detail
+        reason = ("%s; %s" % (reason, live_note)) if reason else live_note
     ch: Dict[str, Optional[str]] = {"status": status}
+    if live_spec is not None:
+        ch["live"] = live_spec
     if status in TERMINAL:
         # D31 (2026-10-31): a close or drop needs no owner words; a reason is recorded if given
         ch["close_reason"] = reason or "no reason given"
@@ -877,6 +1391,291 @@ def move(tid: str, status: str, said: str = "", why: str = "", root: Optional[st
         tail += " [recorded owner statement; unauthenticated]"
     return update(tid, "%s%s%s" % (verb, (" (%s)" % reason) if reason else "", tail), root, push,
                   expect_version=expect_version, **ch)
+
+
+# --------------------------------------------------------------------------- live promises
+
+_LIVE_DUR_RE = re.compile(r"^(?:\d+(?:\.\d+)?[smhdw])+$", re.I)
+_LIVE_DUR_PART = re.compile(r"(\d+(?:\.\d+)?)([smhdw])", re.I)
+_LIVE_UNIT_SECS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0, "w": 604800.0}
+_LIVE_KEYS = frozenset(("reading", "max_age", "hook", "unit"))
+
+
+def parse_live_duration(text: str) -> Optional[float]:
+    """Parse a liveness duration like '90s', '30m', '6h', '2d', '1w', or '1h30m' into seconds."""
+    s = (text or "").strip()
+    if not s or not _LIVE_DUR_RE.match(s):
+        return None
+    total = 0.0
+    for num_s, unit in _LIVE_DUR_PART.findall(s):
+        total += float(num_s) * _LIVE_UNIT_SECS[unit.lower()]
+    return total if total > 0 else None
+
+
+def _fmt_live_age(seconds: float) -> str:
+    if seconds < 120:
+        return "%ds" % int(round(seconds))
+    if seconds < 7200:
+        return "%.1fm" % (seconds / 60.0)
+    if seconds < 172800:
+        return "%.1fh" % (seconds / 3600.0)
+    return "%.1fd" % (seconds / 86400.0)
+
+
+def parse_live_spec(spec: str) -> Dict[str, object]:
+    """Parse a `--live` operational promise. Raises Refused when empty or malformed.
+
+    Accepted forms:
+      - `reading=<path> max_age=<dur>` (e.g. `6h`, `30m`, `2d`, `90s`; expands `~`)
+      - `hook=<path>` (file exists and is non-empty)
+      - `unit=<label>` (launchd/systemd unit loaded/running)
+      - combinations of the above (e.g. `unit=<label> reading=<path> max_age=<dur>`)
+      - `once: <reason>` (explicit one-time operational close with reason)
+    """
+    if spec is None:
+        raise Refused("empty --live promise")
+    raw = str(spec).strip()
+    if not raw:
+        raise Refused("empty --live promise; expected reading=<path> max_age=<dur>, "
+                      "hook=<path>, unit=<label>, or 'once: <reason>'")
+    if re.search(r"[\r\n]", raw):
+        raise Refused("--live promise must be a single line")
+    if raw.lower().startswith("once:"):
+        reason = raw[5:].strip()
+        if not reason:
+            raise Refused("--live 'once:' promise requires a reason")
+        return {"kind": "once", "reason": reason, "raw": raw}
+    try:
+        tokens = shlex.split(raw)
+    except ValueError as exc:
+        raise Refused("malformed --live promise (%s): %r" % (exc, raw))
+    if not tokens:
+        raise Refused("empty --live promise")
+    kv: Dict[str, str] = {}
+    for tok in tokens:
+        if "=" not in tok:
+            raise Refused("malformed --live token %r (expected key=value or 'once: <reason>')" % tok)
+        key, _, val = tok.partition("=")
+        key = key.strip().lower()
+        val = val.strip()
+        if key not in _LIVE_KEYS:
+            raise Refused("unknown --live key %r (allowed: reading, max_age, hook, unit)" % key)
+        if not val:
+            raise Refused("empty value for %s= in --live promise" % key)
+        if key in kv:
+            raise Refused("duplicate key %r in --live promise" % key)
+        kv[key] = val
+    if not any(k in kv for k in ("reading", "hook", "unit")):
+        raise Refused("--live requires at least one of reading=, hook=, unit=, or 'once: <reason>'")
+    max_age_s: Optional[float] = None
+    if "max_age" in kv:
+        max_age_s = parse_live_duration(kv["max_age"])
+        if max_age_s is None:
+            raise Refused("invalid max_age %r (expected e.g. 90s, 30m, 6h, 2d)" % kv["max_age"])
+    if "reading" in kv and max_age_s is None:
+        raise Refused("--live reading= requires max_age=<dur> (e.g. max_age=6h)")
+    return {
+        "kind": "check",
+        "raw": raw,
+        "reading": kv.get("reading"),
+        "max_age": kv.get("max_age"),
+        "max_age_s": max_age_s,
+        "hook": kv.get("hook"),
+        "unit": kv.get("unit"),
+    }
+
+
+def _check_unit_live(label: str) -> Tuple[bool, str]:
+    """Check whether a launchd or systemd unit is loaded/running on this host."""
+    if sys.platform == "darwin":
+        try:
+            r = subprocess.run(
+                ["launchctl", "print", "gui/%d/%s" % (os.getuid(), label)],
+                capture_output=True, text=True, timeout=15)
+        except Exception as exc:  # noqa: BLE001
+            return False, "launchctl check failed for %s: %s" % (label, exc)
+        if r.returncode != 0 or not (r.stdout or "").strip():
+            return False, "launchd unit not loaded: %s" % label
+        state = ""
+        runs: Optional[int] = None
+        for line in r.stdout.splitlines():
+            s = line.strip()
+            if s.startswith("state = ") and not state:
+                state = s.split("= ", 1)[1].strip()
+            elif s.startswith("runs = ") and runs is None:
+                try:
+                    runs = int(s.split("= ", 1)[1].strip())
+                except ValueError:
+                    pass
+        if state == "running":
+            return True, "unit %s running" % label
+        if runs is not None and runs > 0:
+            return True, "unit %s loaded (state=%s, runs=%d)" % (label, state or "?", runs)
+        if state:
+            return False, "unit %s loaded but never ran (state=%s, runs=%s)" % (label, state, runs)
+        return True, "unit %s loaded" % label
+    if shutil.which("systemctl"):
+        for cmd in (["systemctl", "--user", "is-active", label],
+                    ["systemctl", "is-active", label]):
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            except Exception:  # noqa: BLE001
+                continue
+            word = (r.stdout or "").strip().lower()
+            if r.returncode == 0 and word in ("active", "activating"):
+                return True, "systemd unit %s %s" % (label, word)
+            if word and word != "unknown":
+                return False, "systemd unit %s not active (%s)" % (label, word)
+        return False, "systemd unit not active: %s" % label
+    return False, "cannot verify unit %s: neither launchctl nor systemctl available" % label
+
+
+def check_live_spec(spec: str, now: Optional[float] = None) -> Tuple[bool, str]:
+    """Evaluate a `--live` promise right now. Returns `(ok, detail)`."""
+    try:
+        parsed = parse_live_spec(spec)
+    except Refused as exc:
+        return False, str(exc)
+    if parsed["kind"] == "once":
+        return True, "once: %s" % parsed["reason"]
+    now_ts = time.time() if now is None else float(now)
+    ok_parts: List[str] = []
+    fail_parts: List[str] = []
+
+    reading = parsed.get("reading")
+    if reading:
+        path = os.path.expanduser(str(reading))
+        try:
+            st = os.stat(path)
+        except OSError:
+            fail_parts.append("reading missing: %s" % path)
+        else:
+            if not os.path.isfile(path):
+                fail_parts.append("reading is not a file: %s" % path)
+            elif st.st_size <= 0:
+                fail_parts.append("reading is empty (0 bytes): %s" % path)
+            else:
+                age = max(0.0, now_ts - st.st_mtime)
+                max_age_s = parsed.get("max_age_s")
+                if max_age_s is not None and age > float(max_age_s):  # type: ignore[arg-type]
+                    fail_parts.append("reading stale (%s > max_age %s): %s"
+                                      % (_fmt_live_age(age), parsed.get("max_age"), path))
+                else:
+                    ok_parts.append("reading ok (%dB, age %s): %s"
+                                    % (st.st_size, _fmt_live_age(age), path))
+
+    hook = parsed.get("hook")
+    if hook:
+        path = os.path.expanduser(str(hook))
+        try:
+            st = os.stat(path)
+        except OSError:
+            fail_parts.append("hook missing: %s" % path)
+        else:
+            if not os.path.isfile(path):
+                fail_parts.append("hook is not a file: %s" % path)
+            elif st.st_size <= 0:
+                fail_parts.append("hook is empty (0 bytes): %s" % path)
+            else:
+                ok_parts.append("hook ok (%dB): %s" % (st.st_size, path))
+
+    unit = parsed.get("unit")
+    if unit:
+        u_ok, u_detail = _check_unit_live(str(unit))
+        if u_ok:
+            ok_parts.append(u_detail)
+        else:
+            fail_parts.append(u_detail)
+
+    if fail_parts:
+        return False, "; ".join(fail_parts)
+    return True, "; ".join(ok_parts)
+
+
+def recheck(homes: Optional[Sequence[Home]] = None, project: Optional[str] = None,
+            root: Optional[str] = None, push: bool = True, dry_run: bool = False,
+            now: Optional[float] = None) -> Dict[str, object]:
+    """Re-verify every `done` ticket carrying a `live:` promise.
+
+    A still-live promise is left untouched. A dead promise reopens the SAME ticket id (never files
+    a second ticket) with a dated log entry naming the failure reason.
+    """
+    if homes is None:
+        homes = homes_for(project, root=root) if project else all_homes(root=root)
+    ts = load(homes)
+    ts.sort(key=lambda t: (t.get("project", ""), _num(t.get("id", "")), t.get("id", "")))
+    n_live = 0
+    n_reopened = 0
+    n_once = 0
+    n_dead = 0
+    errors: List[str] = []
+    items: List[Dict[str, str]] = []
+    for t in ts:
+        if t.get("status") != "done":
+            continue
+        spec = (t.get("live") or "").strip()
+        if not spec:
+            continue
+        tid = t["id"]
+        proj = t.get("project") or ""
+        try:
+            parsed = parse_live_spec(spec)
+        except Refused as exc:
+            parsed = None
+            ok, detail = False, str(exc)
+        else:
+            if parsed["kind"] == "once":
+                n_once += 1
+                items.append({
+                    "id": tid, "project": proj, "live": spec,
+                    "state": "once", "detail": "once: %s" % parsed["reason"], "action": "kept",
+                })
+                continue
+            ok, detail = check_live_spec(spec, now=now)
+        if ok:
+            n_live += 1
+            items.append({
+                "id": tid, "project": proj, "live": spec,
+                "state": "live", "detail": detail, "action": "kept",
+            })
+            continue
+        n_dead += 1
+        if dry_run:
+            items.append({
+                "id": tid, "project": proj, "live": spec,
+                "state": "dead", "detail": detail, "action": "would reopen",
+            })
+            continue
+        try:
+            _, git_state = move(tid, "open", why="recheck failed: %s" % detail,
+                                root=root, push=push)
+            n_reopened += 1
+            items.append({
+                "id": tid, "project": proj, "live": spec,
+                "state": "dead", "detail": detail, "action": "reopened", "git": git_state,
+            })
+        except Refused as exc:
+            err_msg = "%s: %s" % (tid, exc)
+            errors.append(err_msg)
+            items.append({
+                "id": tid, "project": proj, "live": spec,
+                "state": "dead", "detail": detail, "action": "error: %s" % exc,
+            })
+    return {
+        "checked": len(items),
+        "live": n_live,
+        "reopened": n_reopened,
+        "once": n_once,
+        "dead": n_dead,
+        "errors": errors,
+        "items": items,
+    }
+
+
+def recheck_all(root: Optional[str] = None, push: bool = True, dry_run: bool = False,
+                now: Optional[float] = None) -> Dict[str, object]:
+    """Re-verify every `done` ticket with a `live:` promise across all ticket homes."""
+    return recheck(homes=all_homes(root=root), root=root, push=push, dry_run=dry_run, now=now)
 
 
 # --------------------------------------------------------------------------- dependencies

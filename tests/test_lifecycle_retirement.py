@@ -35,9 +35,15 @@ from tests import needs_private  # noqa: E402
 
 
 def a_plan(**over):
+    # 🔴 `created_by` is THIS machine's key, not the word "test". `_converge_one` refuses a plan
+    # whose author is not a machine of this deployment (`plans.authoring_deployment`, and the
+    # 2026-11-17 incident behind it), so a fixture authored by a machine no `machines.md` lists
+    # would be refused before reaching any of the retirement machinery these tests exist to
+    # exercise. These classes already run against the real `machines.md` under
+    # `@needs_private`, so this machine's own key is the honest author for them.
     base = dict(plan_id="rename-alpha-20260930", kind="rename", repo_id="alpha",
                 machines=("all",), old="~/dev/Alpha", new="~/dev/Beta", disposition="",
-                created_at="2026-09-30T16:00:00-07:00", created_by="test", note="")
+                created_at="2026-09-30T16:00:00-07:00", created_by=machine.key(), note="")
     base.update(over)
     return plans.Plan(**base)
 

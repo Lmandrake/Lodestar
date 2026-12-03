@@ -1,24 +1,22 @@
-"""Board prose never reaches the public remote (ruling 5, 2026-10-13: "Plug the last leaks").
+"""Lodestar's private-text guard.
 
-Lodestar's remote is public-hosted, and the board is written by sessions that read work mail. What
-they write as PROSE cannot be classified reliably, so the rule is structural and checkable:
+Lodestar-dev is a private repo and the publish manifest keeps `journal/**`, `loops/**` and
+`tickets/**` out of the public mirror. On 2026-11-30 Mandrake retired ruling 5's loop-prose and
+journal-note refusal ("Retire it; private repo rules apply"), so `shape()` accepts loop prose and
+journal notes while still refusing malformed journal JSON and unparseable loop frontmatter.
 
-* **A loop file carries only its frontmatter and a fixed pointer line.** The body — the prose
-  sessions write — lives at `<private store>/projects/Lodestar/loops/<id>.md` (`lib.boundary`).
-  `write_body` / `read_body` are its door.
-* **A journal event carries no `note`.** The note goes to
-  `.../projects/Lodestar/journal-notes/<date>/<machine>.jsonl` and the event keeps
-  `note_ref: jnote_<12 hex>`; `note_text` reads it back where the store is reachable.
-* **Some paths are never committed here at all** (`FORBIDDEN`): conversation records, handoffs,
-  consult transcripts, private airlock material, per-machine memory snapshots of work machines.
-* **No added line of board state may carry a private marker** (`MARKERS`): an address in one of
-  the configured private domains other than the owner's own, an Outlook item id, a Teams thread id. A backstop, not the rule: it cannot
-  see paraphrase, which is why the first three rules are structural.
+What remains refused on commits and pushes:
 
-`fix()` repairs the first two in the working tree (moving prose to the private store, or — on a
-machine without one — to a machine-local stash under `~/dev/.lodestar/withheld/`, so
-nothing is dropped and the tree is left clean). `violations()` reports what is still unsafe, and
-the sweep and the pre-commit hook both refuse those paths. Neither ever deletes data.
+* **Forbidden paths** (`FORBIDDEN`): conversation records, handoffs, consult transcripts, private
+  airlock material, per-machine memory snapshots of work machines.
+* **Private markers** (`MARKERS`): an address in one of the configured private domains other than
+  the owner's own, an Outlook item id, a Teams thread id.
+* **Untracked projects** (`lib.untracked`): no file or added line may name a project carrying a
+  `.lodestar-untracked` marker.
+* **Malformed journal JSON / unparseable loop frontmatter** (`shape()`).
+
+`read_body` / `write_body` / `note_text` / `fix()` remain for existing private-store records and
+`RESTORABLE` tracked files. Neither ever deletes data.
 """
 
 from __future__ import annotations
@@ -462,14 +460,16 @@ def forbidden(rel: str, work_keys: Optional[Sequence[str]] = None) -> Optional[s
 
 
 def shape(rel: str, text: str) -> Optional[str]:
-    """Why a loop or journal file's content is not in the safe shape, or None."""
+    """Why a loop or journal file's content is not parseable, or None.
+
+    Loop prose and journal notes are allowed under private repo rules (retired 2026-11-30);
+    unparseable frontmatter and malformed/non-object journal JSON stay refused.
+    """
     if _is_loop(rel):
         try:
-            _, body = frontmatter.parse(text)
+            frontmatter.parse(text)
         except ValueError:
             return "unparseable loop file"
-        if not is_clean_body(body, _loop_id(rel)):
-            return "loop prose in Lodestar (it belongs in the private store's projects/Lodestar/loops/)"
     elif _is_event(rel):
         try:
             record = json.loads(text)
@@ -477,8 +477,6 @@ def shape(rel: str, text: str) -> Optional[str]:
             return "unparseable journal event (refused rather than guessed safe)"
         if not isinstance(record, dict):
             return "journal event is not one JSON object (refused rather than guessed safe)"
-        if record.get("note"):
-            return "journal note in Lodestar (it belongs in the private store as note_ref)"
     return None
 
 

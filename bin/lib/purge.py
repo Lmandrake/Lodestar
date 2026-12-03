@@ -209,23 +209,29 @@ def coordinate_matches(coord: Coordinate, declared_remote: str) -> bool:
     return skillclone.same_remote("https://" + coord.slug, declared_remote)
 
 
-def protected_paths(dev_root: Optional[str] = None, lodestar_root: Optional[str] = None
+def protected_paths(project_root: Optional[str] = None, lodestar_root: Optional[str] = None
                     ) -> List[str]:
     """Paths no purge may remove, however a plan is written.
 
     The Lodestar checkout is the control channel: removing it prevents every later repair,
-    including the repair of whatever went wrong. The dev root and the home directory are here
-    because a plan with an empty or truncated path would otherwise resolve to one of them —
+    including the repair of whatever went wrong. Every project root and the home directory are
+    here because a plan with an empty or truncated path would otherwise resolve to one of them —
     a refusal that costs nothing and prevents the worst possible typo.
+
+    🔴 The project roots are DERIVED from the parents `sync/registry.md`'s own rows name
+    (`paths.project_roots`), because `dev_root` is retired. A guard pointed at one configured
+    tree protects a directory that may not even exist while leaving every OTHER parent a project
+    actually lives under removable: present, green, and pointed at nothing. A `project_root`
+    argument still wins — the caller's override and the seam every purge test uses.
     """
-    root = os.path.realpath(dev_root or os.path.expanduser("~/dev"))
-    return [os.path.realpath(lodestar_root or paths.root()),
-            root,
-            os.path.realpath(os.path.expanduser("~"))]
+    roots = ([os.path.realpath(project_root)] if project_root
+             else [os.path.realpath(r) for r in paths.project_roots()])
+    return [os.path.realpath(lodestar_root or paths.root())] + roots + \
+        [os.path.realpath(os.path.expanduser("~"))]
 
 
 def local_refusals(repo_id: str, repo_path: str, declared_path: str, *,
-                   dev_root: Optional[str] = None,
+                   project_root: Optional[str] = None,
                    lodestar_root: Optional[str] = None) -> List[Refusal]:
     """EVERY reason the local removal must not happen. Empty means performable.
 
@@ -249,7 +255,7 @@ def local_refusals(repo_id: str, repo_path: str, declared_path: str, *,
                              % repo_id))
 
     resolved = os.path.realpath(os.path.abspath(os.path.expanduser(repo_path or "")))
-    for guarded in protected_paths(dev_root, lodestar_root):
+    for guarded in protected_paths(project_root, lodestar_root):
         if resolved == guarded:
             found.append(Refusal(PROTECTED,
                                  "%s resolves to %s, which is never removable by a plan. A "

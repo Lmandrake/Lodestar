@@ -104,6 +104,61 @@ class Approval(NamedTuple):
     by: str
 
 
+#: `authoring_deployment`'s three answers. 🔴 THREE, never two: "this deployment authored it",
+#: "another deployment authored it" and "we cannot place the author" are different facts with
+#: different correct actions, and collapsing any pair of them is the measured incident below.
+AUTHOR_OURS = "ours"
+AUTHOR_FOREIGN = "foreign"
+AUTHOR_UNKNOWN = "unknown"
+
+
+def authoring_deployment(plan: Plan, fleet_keys) -> str:
+    """Did THIS deployment author this plan? `AUTHOR_OURS` / `_FOREIGN` / `_UNKNOWN`.
+
+    🔴 **MEASURED INCIDENT, 2026-11-17** (ticket
+    `LODESTAR_SCOPE_LIFECYCLE_PLANS_TO_ONE_DEPLOYMENT`). A second person installed Lodestar
+    from a fork of this board. A fork carries `plans.md` AND `approvals.md`, because an
+    approval travelling in git is §3C's whole design — "authorization at the origin, obedience
+    everywhere else". His registry gave his own board the id `lodestar`, so his first hourly
+    sweep found `rehome-lodestar-20261028`: approved, `Machines: all`, and it obeyed. It
+    rewrote his registry `Remote` and his git `origin` to the first person's repository.
+    Caught before any of his commits were pushed there.
+
+    `("all",)` meant "every machine" with no notion of WHOSE. It now means every machine of the
+    deployment that authored the plan — which is what every author of those rows meant by it,
+    back when one deployment was the only deployment there was.
+
+    **Why the author and not a deployment id in the fingerprint.** A deployment id would have
+    to be part of what an approval promises, or it is a cell anyone can edit afterwards to
+    re-arm a plan approved for another fleet. Part of the promise means inside `fingerprint()`
+    — and every persisted row in `approvals.md` is a hash computed before such a field existed,
+    so adding it lapses every standing approval and asks the owner to re-approve plans he
+    already approved. `created_by` is ALREADY on every row and `fingerprint()` already excludes
+    it (see its docstring, and `tests/test_plans.py`). So this gate reads a field that already
+    travels, moves no fingerprint, and lapses nothing. It is not part of the act that was
+    approved; it is the prior question of whether that act was ever addressed to us.
+
+    `fleet_keys` is this deployment's machine keys — `machine.roles()`, whose source is
+    `machines.md`, one of the four files a second person authors. Passed in rather than read
+    here so the caller owns the file read (and a test can state a fleet without a second
+    computer).
+
+    🔴 **UNKNOWN is the answer that must not be swallowed.** `machine.roles()` returns `{}` for
+    a `machines.md` that is missing or unreadable, and a hand-written plan row can have an empty
+    `Created by`. Neither of those says the plan is foreign and neither says it is ours:
+    reading an empty fleet as FOREIGN would silently skip every plan on the fleet and report a
+    clean sweep — the instrument failing while the report says all is well — and reading a blank
+    author as OURS is the incident above. So the caller gets `AUTHOR_UNKNOWN` and refuses
+    loudly, naming which of the two inputs it could not use.
+    """
+    author = (plan.created_by or "").strip().strip("`").lower()
+    known = {str(key).strip().strip("`").lower() for key in (fleet_keys or ())}
+    known.discard("")
+    if not author or not known:
+        return AUTHOR_UNKNOWN
+    return AUTHOR_OURS if author in known else AUTHOR_FOREIGN
+
+
 def _check_kind(kind: str) -> None:
     if kind not in KINDS:
         raise ValueError("unknown plan kind %r; expected one of %s" % (kind, KINDS))

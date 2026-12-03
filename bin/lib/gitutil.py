@@ -612,9 +612,37 @@ def newest_mtime(repo: str, candidates: Optional[Sequence[str]] = None) -> Optio
     return newest
 
 
+#: Board files a machine rewrites on a timer and the sweep itself carries: Bearing's counts-only
+#: status (bin/bearing_cycle.py publish_status, every ~10 min) and the hourly heartbeat
+#: (lib/heartbeat.py). Each is (directory segments, file suffix); `*` matches one segment.
+#: Measured 2026-11-30 on the Desktop: the status file alone kept the board "changed within the
+#: last 10m" on every sweep, so its heartbeats never reached origin (ticket
+#: LODESTAR_COMMIT_DESKTOP_HEARTBEATS_BEARING_KEEPS_BOARD_BUSY). They still COMMIT; they only stop
+#: holding the settle clock. A human-edited path beside them still holds it.
+SWEEP_CARRIED = (
+    (("sync", "bearing-status"), ".json"),
+    (("journal", "*"), ".heartbeat"),
+)
+
+
+def is_sweep_carried(path: str) -> bool:
+    """True for a machine-rewritten board file that must not defer the sweep's send."""
+    parts = path.replace(os.sep, "/").lstrip("./").split("/")
+    for dirs, suffix in SWEEP_CARRIED:
+        if len(parts) != len(dirs) + 1 or not parts[-1].endswith(suffix):
+            continue
+        if all(want in ("*", got) for want, got in zip(dirs, parts)):
+            return True
+    return False
+
+
 def quiescent(repo: str, seconds: int, candidates: Optional[Sequence[str]] = None) -> bool:
-    """True when nothing has changed for `seconds`. A clean tree is trivially quiescent."""
-    newest = newest_mtime(repo, candidates)
+    """True when nothing has changed for `seconds`. A clean tree is trivially quiescent.
+
+    Sweep-carried status files (`SWEEP_CARRIED`) do not count: they are rewritten on a timer by
+    design, so counting them would keep the board unsettled forever."""
+    pool = changed_paths(repo) if candidates is None else candidates
+    newest = newest_mtime(repo, [p for p in pool if not is_sweep_carried(p)])
     if newest is None:
         return True
     return (time.time() - newest) >= seconds

@@ -1,0 +1,83 @@
+cd ~/dev/MandrakeWorkflows/skills/crystallize/scripts && python3 - <<'EOF'
+p='retro_metrics.py'; s=open(p).read()
+def rep(a,b):
+    global s
+    assert a in s, a[:70]
+    s=s.replace(a,b)
+rep('''def repos():
+    """[(label, path)]: every ~/dev/* directory, plus the repo run from. A seat clone outside
+    ~/dev takes the place of the ~/dev copy that shares its origin (that copy is a mirror and
+    may lag); it is labelled by its own folder name."""
+    out = {}
+    try:
+        dev = sorted(p for p in DEV.iterdir() if p.is_dir() and not p.name.startswith("."))
+    except OSError:
+        dev = []
+    for p in dev:
+        out[p.name] = p
+    here = _here_repo()
+    if here and here.resolve().parent != DEV.resolve():
+        o = _origin(here)
+        if o:
+            for name, p in list(out.items()):
+                if _origin(p) == o:
+                    del out[name]
+        out[here.name] = here
+    return sorted(out.items())''','''def repos():
+    """[(label, path)]: every ~/dev/* directory, plus the repo run from, minus untracked
+    projects (their names may not be written anywhere; `withheld_count` counts them).
+
+    A seat clone outside ~/dev is labelled by its origin's repo name (else its folder name) and
+    takes the place of the ~/dev entry of that name, which may be a read-only export of the
+    same project that lags it and carries no .git to match on."""
+    out = {}
+    try:
+        dev = sorted(p for p in DEV.iterdir() if p.is_dir() and not p.name.startswith("."))
+    except OSError:
+        dev = []
+    for p in dev:
+        out[p.name] = p
+    here = _here_repo()
+    if here and here.resolve().parent != DEV.resolve():
+        o = _origin(here)
+        out[re.split(r"[/:]", o)[-1] if o else here.name] = here
+    hidden = untracked_names()
+    return sorted((k, v) for k, v in out.items() if k not in hidden and v.name not in hidden)
+
+
+def withheld_count():
+    return len(untracked_names())''')
+rep('''        "project_skills_could_not_look": blind,
+    }''','''        "project_skills_could_not_look": blind,
+        "_withheld_untracked_repos": withheld_count(),  # not looked at by rule, names withheld
+    }''')
+rep('''    out["_could_not_look"] = blind
+    return out''','''    out["_could_not_look"] = blind
+    out["_withheld_untracked_repos"] = withheld_count()
+    return out''')
+rep('''                               for s in (o, n)],''','''                               for s in (o, n)],  # `_` keys are not repos''')
+s=s.replace('''sum(v["n"] for k, v in s["handoffs"].items() if not k.startswith("_"))''','''sum(v["n"] for k, v in s["handoffs"].items() if not k.startswith("_") and isinstance(v, dict))''')
+open(p,'w').write(s)
+
+t='/home/someone-else/dev/MandrakeWorkflows/tests/test_crystallize_scripts.py'; s=open(t).read()
+a='''    def test_unreadable_repo_is_could_not_look_not_zero(self):'''
+b='''    def test_seat_clone_replaces_the_dev_copy_of_its_origin(self):
+        (self.seat / ".git").rmdir()
+        (self.seat / ".git").mkdir()
+        (self.seat / ".git" / "config").write_text(
+            '[remote "origin"]\\n\\turl = git@github.com:someone/ProjA.git\\n')
+        r = self.run_cmd("skills", "--days", "36500")
+        self.assertEqual(r["project_skills"]["ProjA"]["registered"], ["seatskill"])
+        self.assertEqual(r["project_skills"]["ProjA"]["path"], str(self.seat))
+        self.assertNotIn("seat", r["project_skills"])
+
+    def test_untracked_repo_is_withheld(self):
+        (self.home / "dev" / "ProjA" / ".lodestar-untracked").write_text("")
+        r = self.run_cmd("skills", "--days", "36500")
+        self.assertNotIn("ProjA", json.dumps(r))
+        self.assertEqual(r["_withheld_untracked_repos"], 1)
+
+    def test_unreadable_repo_is_could_not_look_not_zero(self):'''
+assert a in s; open(t,'w').write(s.replace(a,b,1))
+EOF
+grep -n "^def untracked_names\|^def repos\|^def _here" retro_metrics.py; cd ~/dev/MandrakeWorkflows && python3 tests/test_crystallize_scripts.py 2>&1 | grep -E "^(FAIL|ERROR|Ran|OK|FAILED|AssertionError)"

@@ -96,7 +96,11 @@ def plan(**over):
         new=COORD,
         disposition="purge",
         created_at="2026-10-01T09:00:00.000000-07:00",
-        created_by="test",
+        # 🔴 The authoring machine, not the word "test": `_converge_one` refuses a plan it
+        # cannot place in THIS deployment's `machines.md`, so a fixture that patches
+        # `machine.key` must name a fleet containing that key and author the plan from it.
+        # See `plans.authoring_deployment` and tests/test_plans_deployment_scope.py.
+        created_by="mt-001",
         note="exercising the purge executor",
     )
     fields.update(over)
@@ -149,7 +153,7 @@ class PurgeTestCase(unittest.TestCase):
         self._patch(purge, "local_refusals",
                     lambda repo_id, path, declared, **kw: real_local(
                         repo_id, path, declared,
-                        dev_root=self.dev, lodestar_root=self.lodestar))
+                        project_root=self.dev, lodestar_root=self.lodestar))
         self.runner = Runner()
 
     def _env(self, name, value):
@@ -849,6 +853,7 @@ class RefusalTest(PurgeTestCase):
         repo = self.repo()
         self._patch(lifecycle, "_row_for", lambda repo_id: self.row(repo))
         self._patch(machine, "key", lambda: "mt-001")
+        self._patch(machine, "roles", lambda machines_path=None: {"mt-001": "desktop"})
         self._patch(machine, "role", lambda: "desktop")
 
         status, lines = lifecycle._converge_one(
@@ -887,6 +892,7 @@ class AlreadyRemovedTest(PurgeTestCase):
         `_converge_one`, because that is where the branch lives."""
         self._patch(lifecycle, "_row_for", lambda repo_id: None)
         self._patch(machine, "key", lambda: "mt-001")
+        self._patch(machine, "roles", lambda machines_path=None: {"mt-001": "desktop"})
         self._patch(machine, "role", lambda: "desktop")
 
         status, lines = lifecycle._converge_one(plan(old=self.repo()), False, armed=True)
@@ -1033,11 +1039,12 @@ class TestEndToEndCLI(unittest.TestCase):
         self._patch(lifecycle.validate, "faults", lambda *a, **kw: [])
         self._patch(lifecycle.journal, "append", lambda *a, **kw: None)
         self._patch(machine, "key", lambda: "mt-001")
+        self._patch(machine, "roles", lambda machines_path=None: {"mt-001": "desktop"})
         self._patch(machine, "role", lambda: "desktop")
         real_local = purge.local_refusals
         self._patch(purge, "local_refusals",
                     lambda repo_id, path, declared, **kw: real_local(
-                        repo_id, path, declared, dev_root=self.dev,
+                        repo_id, path, declared, project_root=self.dev,
                         lodestar_root=os.path.join(self.dev, "Lodestar")))
         # `cmd_converge` takes no `runner`, so without this the scope probe would shell out
         # to the real `gh auth status` and the test would answer differently on a machine

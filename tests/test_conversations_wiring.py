@@ -157,10 +157,13 @@ class TestHookWiring(unittest.TestCase):
 
 
 class TestRitualWiring(unittest.TestCase):
-    @needs_private("claude/global/55-handoff-on-reboot.md")
+    @needs_private("claude/rules/handoff-on-reboot.md")
     def test_the_handoff_ritual_names_the_capture_step(self):
-        """Lukas's primary trigger was 'as part of handoff'. It has to be written down."""
-        text = _source("claude/global/55-handoff-on-reboot.md")
+        """Lukas's primary trigger was 'as part of handoff'. It has to be written down.
+
+        Since global-claudemd 0.2.0 (2026-11-27) the loaded fragment 55 keeps only the trigger
+        and points at `claude/rules/handoff-on-reboot.md`, which holds the ritual's steps."""
+        text = _source("claude/rules/handoff-on-reboot.md")
         self.assertIn("conversations.py", text,
                       "the handoff ritual is followed by reading it; a step absent from "
                       "the text is a step nobody runs")

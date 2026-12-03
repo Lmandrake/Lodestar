@@ -727,9 +727,14 @@ def not_global(path: Optional[str] = None) -> Tuple[List[Tuple[str, str]], List[
     return (entries, faults)
 
 
-def scan_unlisted(dev_root: str, table_rows: List[Row],
+def scan_unlisted(project_roots, table_rows: List[Row],
                   ignored: Iterable[str] = ()) -> Tuple[List[str], List[str], int]:
-    """One walk. Returns (unlisted, patterns that matched nothing, suppressed count).
+    """One walk per project root. Returns (unlisted, patterns that matched nothing, suppressed).
+
+    `project_roots` is one directory or an iterable of them -- the parents projects actually
+    live under (`paths.project_roots()`), because `dev_root` is retired and a project is
+    tracked wherever it lives. A single string is still accepted, which is what every existing
+    caller and test passes.
 
     Reporting the unused patterns matters: a typo'd pattern suppresses nothing and is
     otherwise indistinguishable from a working one, so it would sit in the file reading as
@@ -737,33 +742,36 @@ def scan_unlisted(dev_root: str, table_rows: List[Row],
     achieved nothing. Reported as a line, not a fault: a repo can be legitimately absent
     from a machine.
     """
+    roots = [project_roots] if isinstance(project_roots, str) else list(project_roots)
     listed = set(os.path.realpath(row.target) for row in table_rows)
     patterns = list(ignored)
     used = set()      # type: Set[str]
     found, suppressed = [], 0
 
-    for base, dirs, files in os.walk(dev_root):
-        dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", "plugins")]
-        if "SKILL.md" not in files or os.path.realpath(base) in listed:
-            continue
-        relative = os.path.relpath(base, dev_root)
-        hit = None
-        for pattern in patterns:
-            if fnmatch.fnmatch(relative, pattern) or fnmatch.fnmatch(relative + "/", pattern):
-                hit = pattern
-                break
-        if hit:
-            used.add(hit)
-            suppressed += 1
-        else:
-            found.append(base)
-    return (sorted(found), [p for p in patterns if p not in used], suppressed)
+    for root in roots:
+        for base, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", "plugins")]
+            if "SKILL.md" not in files or os.path.realpath(base) in listed:
+                continue
+            relative = os.path.relpath(base, root)
+            hit = None
+            for pattern in patterns:
+                if fnmatch.fnmatch(relative, pattern) \
+                        or fnmatch.fnmatch(relative + "/", pattern):
+                    hit = pattern
+                    break
+            if hit:
+                used.add(hit)
+                suppressed += 1
+            else:
+                found.append(base)
+    return (sorted(set(found)), [p for p in patterns if p not in used], suppressed)
 
 
-def unlinked(dev_root: str, table_rows: List[Row]) -> List[str]:
-    """SKILL.md dirs under dev_root that no table row points at. Reported, never linked.
+def unlinked(project_roots, table_rows: List[Row]) -> List[str]:
+    """SKILL.md dirs under the project roots that no table row points at. Never linked.
 
     Kept at its original signature so existing callers and tests are unaffected; new work
     should call `scan_unlisted`, which also reports suppression.
     """
-    return scan_unlisted(dev_root, table_rows)[0]
+    return scan_unlisted(project_roots, table_rows)[0]

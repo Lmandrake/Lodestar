@@ -328,6 +328,34 @@ class TestRunAndSurfacing(MirrorCase):
         (second,) = self.run_all(now=86400.0 * 100 + 60)
         self.assertEqual(second.surface, mirrors.NOTE)
 
+    def test_credential_failures_are_not_classified_as_refused(self):
+        for err in (
+            "fatal: could not read Username for https://x: terminal prompts disabled",
+            "fatal: could not read Password for 'https://u@x': terminal prompts disabled",
+            "remote: Invalid username or token.\nfatal: Authentication failed for 'https://x/'",
+            "fatal: unable to access 'https://x/': The requested URL returned error: 401",
+        ):
+            state = mirrors._classify_failure(err)
+            self.assertEqual(state, mirrors.CREDENTIAL_FAILED, err)
+            self.assertNotEqual(state, mirrors.REFUSED, err)
+        for err in (
+            "Permission denied (publickey).",
+            "ERROR: Repository not found.",
+            "fatal: unable to access 'https://x/': The requested URL returned error: 403",
+            "fatal: '/missing' does not appear to be a git repository",
+        ):
+            self.assertEqual(mirrors._classify_failure(err), mirrors.REFUSED, err)
+        self.assertEqual(
+            mirrors._classify_failure("fatal: unable to access 'https://x/': Could not resolve host: x"),
+            mirrors.TRANSPORT_UNKNOWN,
+        )
+        mem = {}
+        out = mirrors.Outcome("thing", "Thing", MIRROR_URL, mirrors.CREDENTIAL_FAILED, "no creds")
+        first = mirrors._surface(out, mem, 86400.0 * 100)
+        second = mirrors._surface(out, mem, 86400.0 * 100 + 60)
+        self.assertEqual((first.state, first.surface), (mirrors.CREDENTIAL_FAILED, mirrors.FLAGGED))
+        self.assertEqual(second.surface, mirrors.NOTE)
+
     def test_dry_run_records_nothing(self):
         self.run_all(dry_run=True)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "memory.json")))

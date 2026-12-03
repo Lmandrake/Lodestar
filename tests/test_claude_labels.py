@@ -12,6 +12,7 @@ import claudeconf
 from lib import claudeskills, machine
 from tests.test_claudeconf import ConfTest
 from tests import needs_private, real_home_key, real_key  # noqa: E402
+from tests import deployment_tests
 
 LABELLED = """| Key | Role | Locks | Labels | Notes |
 |-----|------|-------|--------|-------|
@@ -50,6 +51,7 @@ class TestLabelParsing(unittest.TestCase):
         self.assertEqual(machine.labels_table(old), {"a": []})
 
     @needs_private("machines.md")
+    @deployment_tests.this_fleet_role('desktop')
     def test_the_real_registry_declares_the_agreed_labels(self):
         real = os.path.join(REPO, "machines.md")
         table = machine.labels_table(real)
@@ -110,6 +112,7 @@ class TestSkillsLabelMatching(unittest.TestCase):
         self.assertFalse(claudeskills.applies(row, "tower", ["windows-wsl", "home"]))
 
     @needs_private("claude/skills.md")
+    @deployment_tests.this_fleet_role('desktop')
     def test_labels_default_to_the_registry(self):
         # No labels passed: read from the real machines.md.
         self.assertTrue(claudeskills.applies(self.row("mac"), real_key("laptop")))
@@ -117,13 +120,16 @@ class TestSkillsLabelMatching(unittest.TestCase):
         self.assertTrue(claudeskills.applies(self.row("home"), real_home_key()))
 
     @needs_private("claude/skills.md", "machines.md")
+    @deployment_tests.this_fleet_role('desktop')
     def test_the_real_table_scopes_the_converted_rows(self):
         table = {row.skill: row for row in claudeskills.rows(
             os.path.join(REPO, "claude", "skills.md"))}
         for skill in ("fetcher", "m365-mail-calendar"):
             self.assertEqual(table[skill].machines, "work", skill)
-        for skill in ("cowork-bridge", "waypoint", "mac-gui-driving", "mac-launchd-jobs",
-                      "mac-permissions", "mac-power-and-sleep", "mac-preferences"):
+        # cowork-bridge, waypoint, mac-launchd-jobs, mac-power-and-sleep and mac-preferences left
+        # the table on the owner's 2026-11-18/19 rulings (its `## Not global` section); the two
+        # Machinist mac skills still linked must keep their `mac` scope.
+        for skill in ("mac-gui-driving", "mac-permissions"):
             self.assertEqual(table[skill].machines, "mac", skill)
         for skill, row in table.items():
             if row.machines in ("mac", "work"):
@@ -131,6 +137,7 @@ class TestSkillsLabelMatching(unittest.TestCase):
                 self.assertTrue(claudeskills.applies(row, real_key("laptop")), skill)
                 self.assertFalse(claudeskills.applies(row, real_home_key()), skill)
 
+    @deployment_tests.this_fleet_role('desktop')
     def test_the_real_table_names_no_unknown_selector(self):
         table = claudeskills.rows(os.path.join(REPO, "claude", "skills.md"))
         self.assertEqual(claudeskills.unknown_selectors(

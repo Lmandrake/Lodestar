@@ -13,6 +13,7 @@ import unittest
 
 from lib import claudesettings
 from tests import needs_private, real_home_key  # noqa: E402
+from tests import deployment_tests
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -488,6 +489,7 @@ class TestOverlayCarriesAMachineLocalKey(unittest.TestCase):
         self.assertEqual(claudesettings.render({}, {"statusLine": self.STATUS_LINE}, once), once)
 
     @needs_private("machines.md")
+    @deployment_tests.this_fleet_role('home')
     def test_the_home_overlay_on_disk_is_the_thing_this_pins(self):
         home = real_home_key()
         # Reads the real file: a test over a hand-built dict would stay green if the overlay were

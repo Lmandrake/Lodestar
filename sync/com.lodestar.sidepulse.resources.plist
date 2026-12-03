@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Lodestar's "Resources" SidePulse display (bin/sidepulse_resources.py): LED 7 memory level, LED 6
+  CPU level, LEDs 0..5 the heaviest agents, waiting-on-him sessions pulsing slowly at the front.
+  Idles unless ~/dev/.lodestar/sidepulse-mode says `resources` (read every cycle, no restart needed);
+  the off-switch ~/dev/.lodestar/sidepulse.off pauses it too. Stdlib, zero model calls.
+  Install with bin/install_sidepulse_resources.sh.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lodestar.sidepulse.resources</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@PY@</string>
+        <string>@LODESTAR@/bin/sidepulse_resources.py</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string>
+        <key>LODESTAR_RUNTIME</key>
+        <string>sidepulse-resources</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>20</integer>
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>@LOGS@/lodestar-sidepulse-resources.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOGS@/lodestar-sidepulse-sparkle.err</string>
+</dict>
+</plist>

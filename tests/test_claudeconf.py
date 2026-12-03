@@ -14,6 +14,7 @@ from unittest import mock
 
 import claudeconf
 from tests import needs_private  # noqa: E402
+from tests import deployment_tests  # noqa: E402
 
 MACHINES = """| Key | Role |
 |-----|------|
@@ -347,6 +348,7 @@ class TestRealRepo(unittest.TestCase):
         self.assertTrue(os.path.exists(claudeconf.machine_section()))
 
     @needs_private("machines.md")
+    @deployment_tests.this_machine_has_a_global_section()
     def test_the_machine_section_is_not_in_the_shared_set(self):
         # A Desktop-only claim leaking into the shared sections would be wrong on the Laptop.
         shared = claudeconf.shared_sections()
@@ -1077,3 +1079,117 @@ class TestPendingCapturesSurface(ConfTest):
                                                     os.path.basename(mine))))
         self.assertTrue(os.path.exists(keep))
         self.assertTrue(os.path.exists(theirs))
+
+
+class TestRenderCommitsProvenanceSnapshot(ConfTest):
+    """LODESTAR_COMMIT_RENDER_PROVENANCE_SNAPSHOT_BLOCKS_PULLS: render must not leave
+    claude/snapshot/<key>/CLAUDE.md dirty and blocking the next git pull --rebase."""
+
+    def _git(self, *args):
+        import subprocess
+        return subprocess.check_output(
+            ["git", "-C", self.root] + list(args),
+            stderr=subprocess.STDOUT, text=True)
+
+    def _init_git_repo(self):
+        import subprocess
+        subprocess.run(["git", "init", "-q", "-b", "main", self.root], check=True)
+        self._git("config", "user.email", "test@example.com")
+        self._git("config", "user.name", "Test")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "initial")
+
+    def test_render_commits_only_provenance_leaving_snapshot_clean_and_other_work_untouched(self):
+        self._init_git_repo()
+        # First render creates and commits claude/snapshot/test-box/CLAUDE.md.
+        self.assertEqual(self.run_cmd("render"), 0)
+        self.assertEqual(self._git("status", "--short", "claude/snapshot").strip(), "")
+        commits_after_first = int(self._git("rev-list", "--count", "HEAD").strip())
+
+        # Modify a section, plus leave unrelated staged and unstaged edits in the tree.
+        self.section("30-extra.md", "# Extra\n\nAdded rule.\n")
+        staged_path = os.path.join(self.root, "staged-unrelated.txt")
+        with open(staged_path, "w", encoding="utf-8") as fh:
+            fh.write("keep me staged\n")
+        self._git("add", "staged-unrelated.txt")
+        unstaged_path = os.path.join(self.root, "unstaged-unrelated.txt")
+        with open(unstaged_path, "w", encoding="utf-8") as fh:
+            fh.write("keep me unstaged\n")
+
+        self.assertEqual(self.run_cmd("render"), 0)
+        # Acceptance condition: git status --short claude/snapshot prints nothing.
+        self.assertEqual(self._git("status", "--short", "claude/snapshot").strip(), "")
+        # Unrelated staged and unstaged files were NOT swept into the provenance commit.
+        status_lines = self._git("status", "--short").splitlines()
+        self.assertIn("A  staged-unrelated.txt", status_lines)
+        self.assertIn("?? unstaged-unrelated.txt", status_lines)
+        commits_after_second = int(self._git("rev-list", "--count", "HEAD").strip())
+        self.assertEqual(commits_after_second, commits_after_first + 1)
+
+        # Re-rendering unchanged sources makes no new commit.
+        self.assertEqual(self.run_cmd("render"), 0)
+        commits_after_third = int(self._git("rev-list", "--count", "HEAD").strip())
+        self.assertEqual(commits_after_third, commits_after_second)
+
+
+class TestMemorySnapshotCaseCollision(ConfTest):
+    """LODESTAR_FIX_MEMORY_SNAPSHOT_CASE_FOLDED_HESTIA_TWINS: projects differing only in case
+    must not collide on NTFS/drvfs or APFS case-insensitive filesystems."""
+
+    def test_memory_snapshot_names_suffixes_only_colliding_casefold_twins(self):
+        names = claudeconf.memory_snapshot_names([
+            "-mnt-d-user-dev-Hestia",
+            "-mnt-d-user-dev-hestia",
+            "-mnt-d-user-dev-Lodestar",
+        ])
+        self.assertEqual(names["-mnt-d-user-dev-Lodestar"], "-mnt-d-user-dev-Lodestar")
+        upper = names["-mnt-d-user-dev-Hestia"]
+        lower = names["-mnt-d-user-dev-hestia"]
+        self.assertNotEqual(upper.casefold(), lower.casefold())
+        self.assertTrue(upper.startswith("-mnt-d-user-dev-Hestia--"))
+        self.assertTrue(lower.startswith("-mnt-d-user-dev-hestia--"))
+
+    def test_snapshot_check_and_restore_keep_case_folded_twins_separate(self):
+        # Two physically distinct live source dirs whose project names differ only in case
+        # (simulates ext4 ~/.claude/projects writing into a case-insensitive NTFS/APFS snapshot).
+        src_upper = os.path.join(self.tmp, "live-upper", "memory")
+        src_lower = os.path.join(self.tmp, "live-lower", "memory")
+        os.makedirs(src_upper)
+        os.makedirs(src_lower)
+        upper_md = os.path.join(src_upper, "MEMORY.md")
+        lower_md = os.path.join(src_lower, "MEMORY.md")
+        with open(upper_md, "w", encoding="utf-8") as fh:
+            fh.write("# Upper Hestia notes\n")
+        with open(lower_md, "w", encoding="utf-8") as fh:
+            fh.write("# Lower hestia notes\n")
+
+        fake_entries = [
+            ("-mnt-d-user-dev-Hestia", src_upper, [upper_md]),
+            ("-mnt-d-user-dev-hestia", src_lower, [lower_md]),
+        ]
+        # Render first so CLAUDE.md/settings aren't unrelated drift in cmd_check.
+        self.run_cmd("render")
+        with mock.patch.object(claudeconf, "_live_memory_entries", return_value=fake_entries):
+            _, files, projects = claudeconf.snapshot_all()
+            self.assertEqual((files, projects), (2, 2))
+            names = claudeconf.memory_snapshot_names(
+                ["-mnt-d-user-dev-Hestia", "-mnt-d-user-dev-hestia"])
+            mem_root = claudeconf.memory_snapshot_dir()
+            with open(os.path.join(mem_root, names["-mnt-d-user-dev-Hestia"], "MEMORY.md"),
+                      encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "# Upper Hestia notes\n")
+            with open(os.path.join(mem_root, names["-mnt-d-user-dev-hestia"], "MEMORY.md"),
+                      encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "# Lower hestia notes\n")
+            # Original names are preserved in .project-name for restore-memory.
+            with open(os.path.join(mem_root, names["-mnt-d-user-dev-Hestia"],
+                                   claudeconf.MEMORY_PROJECT_NAME_FILE), encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), "-mnt-d-user-dev-Hestia")
+            # cmd_check sees zero stale auto-memory files (no infinite 1-file drift).
+            out = io.StringIO()
+            with mock.patch("lib.claudesettings.converge_settings",
+                            return_value=("current", "up to date")), \
+                    contextlib.redirect_stdout(out):
+                rc = self.run_cmd("check")
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertNotIn("auto-memory file(s) changed", out.getvalue())

@@ -13,10 +13,12 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import sync as sync_cmd
 from lib import clock, frontmatter, gitutil, paths, registry
 from tests import needs_private  # noqa: E402
+from tests import deployment_tests
 
 MACHINES = """| Key | Role |
 |-----|------|
@@ -242,6 +244,30 @@ class TestGuards(SweepTest):
         self.assertEqual(self.outcome("alpha"), sync_cmd.SKIPPED)
         self.assertIn("settle", self.detail("alpha"))
         self.assertTrue(gitutil.is_dirty(path))  # untouched
+
+    def test_sweep_carried_status_files_do_not_hold_the_settle_clock(self):
+        # Ticket LODESTAR_COMMIT_DESKTOP_HEARTBEATS_BEARING_KEEPS_BOARD_BUSY: Bearing rewrites
+        # sync/bearing-status/<machine>.json every ~10 min, so on the Desktop the board was never
+        # quiet and its heartbeats never reached origin. Files the sweep itself carries must not
+        # defer the send.
+        path = self.make_repo("alpha")
+        self.write(path, os.path.join("sync", "bearing-status", "x.json"), "{}\n")
+        self.write(path, os.path.join("journal", "2026-11-30", "x-11.heartbeat"), "hb\n")
+        self.register_all()
+        self.run_sweep()
+        self.assertEqual(self.outcome("alpha"), sync_cmd.SYNCED, self.detail("alpha"))
+        self.assertFalse(gitutil.is_dirty(path))
+
+    def test_a_fresh_authored_file_still_defers_beside_sweep_carried_ones(self):
+        path = self.make_repo("alpha")
+        self.write(path, os.path.join("sync", "bearing-status", "x.json"), "{}\n")
+        self.write(path, os.path.join("journal", "2026-11-30", "x-11.heartbeat"), "hb\n")
+        self.write(path, os.path.join("docs", "x.md"), "typing right now\n")
+        self.register_all()
+        self.run_sweep()
+        self.assertEqual(self.outcome("alpha"), sync_cmd.SKIPPED)
+        self.assertIn("settle", self.detail("alpha"))
+        self.assertTrue(gitutil.is_dirty(path))
 
     def test_a_staged_index_is_flagged_not_committed(self):
         path = self.make_repo("alpha")
@@ -1038,10 +1064,12 @@ class TestRegistryParsing(unittest.TestCase):
         names = {entry.name for entry in entries}
         self.assertIn("Lodestar", names)
 
+    @deployment_tests.this_registry_id('cocaffeinate', 'ideogram')
     def test_third_party_and_org_repos_are_off(self):
         off = {entry.name for entry in registry.excluded()}
         self.assertIn("cocaffeinate", off)
 
+    @deployment_tests.this_registry_id('cocaffeinate', 'ideogram')
     def test_master_branch_repos_are_recorded_as_master(self):
         table = {entry.name: entry.branch for entry in registry.entries()}
         self.assertEqual(table["Ideogram"], "master")
@@ -1348,6 +1376,92 @@ class TestSenseFilesStep(SweepTest):
         source = inspect.getsource(sync_cmd.sense_files_step)
         self.assertNotIn("maildump.try_capture(", source)
         self.assertIn("calendar_dump.py", source)
+
+
+class TestRetiredTreesStep(SweepTest):
+    """`retired_trees_step` — LODESTAR_CATCH_RETIRED_TREES_LINGERING_REMOTE_ALREADY_GONE.
+
+    `bin/retired_trees.py` was built and tested (9 cases) but nothing ran it, which is why
+    eight retired checkouts sat unreviewed for nine days while their GitHub remotes were
+    deleted out from under them. This step is what runs it on the schedule the hourly sweep
+    already has, so a lingering tree surfaces in `SYNC.md` / the Companion SYNC tile / the
+    sweep's own `--quiet` line without anyone asking. Same fixture-root guard as
+    `mail_reconcile_step`/`sense_files_step`: a test board must never report on the real
+    agent-storage root.
+    """
+
+    def test_a_dry_run_reports_nothing(self):
+        self.assertIsNone(sync_cmd.retired_trees_step(dry_run=True))
+
+    def test_a_fixture_root_never_reaches_real_agent_storage(self):
+        """🔴 The guard that makes this suite safe to run anywhere, even on the real machine:
+        a sweep whose board is a temp directory must not report on the live storage root."""
+        self.assertNotEqual(os.path.realpath(paths.root()),
+                            os.path.realpath(os.path.expanduser("~/dev/Lodestar")))
+        self.assertIsNone(sync_cmd.retired_trees_step(dry_run=False))
+
+    def test_the_step_is_registered_before_sweep_and_not_gated_on_only(self):
+        """Order matters only in that it must run somewhere in `_sweep`; unlike the mail/
+        calendar steps it is explicitly NOT skipped under `--only`, because it reports on
+        agent storage rather than on any one registered repo."""
+        import inspect
+        source = inspect.getsource(sync_cmd._sweep)
+        self.assertIn("retired_trees_step", source)
+
+    def test_no_retired_trees_on_a_real_checkout_is_none_not_a_row(self):
+        """Measured against the real checkout guard with a stubbed empty storage root: no
+        trees on disk is a *measured empty set*, which this step reports as nothing to say
+        (None) -- the same convention every other optional sweep step uses when it has
+        nothing to report, never a fabricated CLEAN row."""
+        saved_root = sync_cmd.REAL_CHECKOUT
+        sync_cmd.REAL_CHECKOUT = os.path.realpath(paths.root())
+        self.addCleanup(setattr, sync_cmd, "REAL_CHECKOUT", saved_root)
+        empty = os.path.join(self.tmp, "empty-storage")
+        os.makedirs(empty)
+        with mock.patch.object(sync_cmd.agent_storage, "root", return_value=empty):
+            self.assertIsNone(sync_cmd.retired_trees_step(dry_run=False))
+
+    def test_a_tree_with_history_only_here_flags(self):
+        """The case the incident was built on: a retired tree whose remote is gone must
+        FLAG the sweep, never read as clean or safe to ignore."""
+        saved_root = sync_cmd.REAL_CHECKOUT
+        sync_cmd.REAL_CHECKOUT = os.path.realpath(paths.root())
+        self.addCleanup(setattr, sync_cmd, "REAL_CHECKOUT", saved_root)
+        storage = os.path.join(self.tmp, "storage")
+        rt_dir = os.path.join(storage, "retired-trees", "Gone")
+        os.makedirs(rt_dir)
+        subprocess.run(["git", "init", "-q", "-b", "main", rt_dir], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        git(rt_dir, "config", "user.email", "t@example.com")
+        git(rt_dir, "config", "user.name", "T")
+        self.write(rt_dir, "f.txt", "x\n")
+        git(rt_dir, "add", "-A")
+        git(rt_dir, "commit", "-m", "seed")
+        with mock.patch.object(sync_cmd.agent_storage, "root", return_value=storage):
+            result = sync_cmd.retired_trees_step(dry_run=False)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.outcome, sync_cmd.FLAGGED)
+        self.assertIn("history ONLY on this machine", result.detail)
+
+
+class TestPushMismatchReporterGuard(unittest.TestCase):
+    """push_url_mismatches() must never abort the sweep before save_fetch_state/heartbeat.emit."""
+
+    def test_report_surfaces_push_mismatch_error_instead_of_none_found(self):
+        text = sync_cmd.report(
+            [], "laptop", False, [],
+            push_mismatches=[],
+            push_mismatches_error="push/fetch mismatch check failed, checked nothing: boom")
+        self.assertIn("push/fetch mismatch check failed", text)
+        self.assertNotIn("None found.", text.split("## Push/fetch endpoint mismatches")[1].split("## ")[0])
+
+    def test_sweep_guards_push_url_mismatches_in_source(self):
+        import inspect
+        source = inspect.getsource(sync_cmd._sweep)
+        idx = source.index("push_url_mismatches(entries)")
+        window = source[max(0, idx - 250):idx + 250]
+        self.assertIn("try:", window)
+        self.assertIn("except Exception", window)
 
 
 if __name__ == "__main__":

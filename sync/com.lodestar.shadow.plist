@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Lodestar Phase 3 shadow consumer. Install with docs/SHADOW_AGENT.md.
+
+  bin/shadow.py drains airlock/requests/ under shadow rules: it claims a request by
+  renaming it into airlock/done/<date>/, then PROPOSES rather than performs every
+  irreversible action. Its only write outside ~/dev/Lodestar is a machine-local status
+  JSON and a lock file (design spec §9, decision D-Q).
+
+  Notes that are load-bearing, not decoration:
+
+  - PATH is set explicitly because launchd supplies only /usr/bin:/bin:/usr/sbin:/sbin and
+    never reads a shell rc file. Homebrew is listed first so the runner's `git status`
+    (settledness, decision D-P) uses the same git binary as an interactive shell rather
+    than Apple's /usr/bin/git shim.
+  - LODESTAR_RUNTIME=shadow makes these runs distinguishable in journal history. Without
+    it machine.runtime() stamps `shell`, a catch-all shared with plain terminals and the
+    sync sweep ‑‑ the exact indistinguishability Phase 1 bug 5 was about. No code change:
+    machine.runtime() already honors this override.
+  - ~/ClaudeWork/python/py (the one pinned interpreter, uv 3.13) by absolute path, per
+    design/specs/PYTHON_INTERPRETER_POLICY.md. Never Apple's system python3 (3.9.6) or a
+    Homebrew python, which floats majors and moves Cellar paths.
+  - Both log paths are set because launchd discards stdout and stderr by default, and a job
+    that dies at startup with no log is undiagnosable. Unlike the sync sweep (~700 runs a
+    day, hence ‑‑quiet), this fires four times a day, so a few lines per run is affordable
+    and worth having. Rotate by hand if it ever matters; see docs/SHADOW_AGENT.md.
+  - StartCalendarInterval, NOT StartInterval. Four fixed local times, each ~20 minutes
+    behind a Cowork sensing slot (06:00 / 08:00 / 14:00), plus an end-of-day pass at 17:20
+    so the digest is complete before evening. The Desktop is always on AC with no lid and
+    never sleeps, so calendar firing is reliable here.
+  - RunAtLoad is FALSE ‑‑ deliberately the opposite of the sync agent. A run at every login
+    and reboot would drain the queue at unpredictable moments and inflate the per-day run
+    count that `bin/shadow.py ‑‑gate` reads. Cost: a reboot spanning a slot loses that slot.
+    The gate requires >=1 run per day, not 4, and the digest shows the gap.
+  - THIS JOB IS INSTALLED ON THE DESKTOP ONLY (decision D-M). Two runners draining one
+    queue is a race; the claim-by-rename protocol makes it safe, but both would double the
+    journal events and both render the digest. lib/shadow.CONSUMER_ROLE = "desktop" is the
+    belt to that suspender ‑‑ a stray install on the Laptop exits 0 with outcome
+    `role-skip` and is inert rather than harmful.
+  - This job cannot answer a prompt of any kind, and by design it never needs to: it does
+    not commit or push. com.lodestar.sync picks its output up on its next hourly sweep.
+  - The kill switch is a file: `touch ~/dev/Lodestar/PAUSE` halts every run immediately,
+    with no need to unload the job. A paused run still writes the status JSON, and
+    journals at most one `paused` event per calendar day.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lodestar.shadow</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>@PY@</string>
+        <string>@LODESTAR@/bin/shadow.py</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>LODESTAR_RUNTIME</key>
+        <string>shadow</string>
+    </dict>
+
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict>
+            <key>Hour</key>
+            <integer>6</integer>
+            <key>Minute</key>
+            <integer>20</integer>
+        </dict>
+        <dict>
+            <key>Hour</key>
+            <integer>8</integer>
+            <key>Minute</key>
+            <integer>20</integer>
+        </dict>
+        <dict>
+            <key>Hour</key>
+            <integer>14</integer>
+            <key>Minute</key>
+            <integer>20</integer>
+        </dict>
+        <dict>
+            <key>Hour</key>
+            <integer>17</integer>
+            <key>Minute</key>
+            <integer>20</integer>
+        </dict>
+    </array>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>@LOGS@/lodestar-shadow.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOGS@/lodestar-shadow.err</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

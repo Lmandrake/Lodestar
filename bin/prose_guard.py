@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Lodestar's private-text guard: board prose never reaches github.com (ruling 5, 2026-10-13).
+"""Lodestar's private-text guard: forbidden paths, private markers, untracked projects, and
+malformed journal JSON are refused on commits and pushes.
 
     bin/prose_guard.py --staged     # the pre-commit hook: refuse an unsafe staged change
     bin/prose_guard.py --outgoing   # the pre-push hook: refuse unpushed commits that fail
     bin/prose_guard.py --check      # report unsafe changes in the working tree; exit 1 if any
-    bin/prose_guard.py --fix        # move loop prose / journal notes out of the working tree
+    bin/prose_guard.py --fix        # preserve/restore RESTORABLE paths (or move legacy loop/note text)
     bin/prose_guard.py --migrate    # one-time: everything at HEAD (needs the private store)
 
-Loop prose lives in `<private store>/projects/Lodestar/loops/<id>.md`; edit it there. A
-loop file in Lodestar holds frontmatter and one pointer line. See bin/lib/proseguard.py.
+Loop prose and journal notes are permitted under private repo rules (retired 2026-11-30).
+See bin/lib/proseguard.py.
 """
 
 import argparse
@@ -84,13 +85,12 @@ def main(argv=None) -> int:
         return 1
     if not found:
         return 0
-    print("REFUSED by Lodestar's private-text guard (ruling 5, 2026-10-13): Lodestar's remote is "
-          "github.com.", file=sys.stderr)
+    print("REFUSED by Lodestar's private-text guard:", file=sys.stderr)
     for path, why in found:
         print("  %s — %s" % (path, why), file=sys.stderr)
-    print("\nLoop prose and journal notes: `python3 bin/prose_guard.py --fix`, re-stage, commit.\n"
-          "Edit loop prose in <private store>/projects/Lodestar/loops/<id>.md from now on.\n"
-          "A work path or marker: move the text to the private store and leave an id here.",
+    print("\nForbidden paths, private markers, untracked projects and malformed journal JSON are "
+          "refused.\n"
+          "Move forbidden paths or private markers to the private store and leave an id here.",
           file=sys.stderr)
     return 1
 

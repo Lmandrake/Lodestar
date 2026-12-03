@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The Lodestar companion panel (companion/, built locally by `make -C companion install` into
+  ~/Applications; never committed). GUI session only. KeepAlive {SuccessfulExit: false}: the
+  menu's Quit exits 0 and stays quit; a crash is restarted, throttled to one try per 30 s.
+  Restart after a Quit: launchctl kickstart gui/$(id -u)/com.lodestar.companion
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lodestar.companion</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@APPS@/LodestarCompanion.app/Contents/MacOS/LodestarCompanion</string>
+    </array>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>@LOGS@/lodestar-companion.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOGS@/lodestar-companion.err</string>
+</dict>
+</plist>

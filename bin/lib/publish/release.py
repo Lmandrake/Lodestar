@@ -165,6 +165,7 @@ def check_commits(repo: str, gitdir: str, local: str, remote_sha: str, man, list
     # lapse there legitimately); the tip's report is returned whole.
     by_tree: Dict[str, Dict] = {}
     notes: List[Dict] = []
+    rep: Dict = {}
     for sha in reversed(commits):            # oldest first
         tree = _sgit(gitdir, "rev-parse", "%s^{tree}" % sha).strip()
         if tree not in by_tree:
@@ -173,7 +174,8 @@ def check_commits(repo: str, gitdir: str, local: str, remote_sha: str, man, list
                 os.makedirs(dest)
                 materialize(gitdir, sha, dest)
                 by_tree[tree] = scan_mod.scan_tree(dest, man, lists)
-        rep = dict(by_tree[tree], commit=sha)
+        rep = dict(by_tree[tree])
+        rep["commit"] = sha
         if sha != commits[0] and rep["hits"]:
             if released is None or sha not in released:
                 rep["passed"] = False

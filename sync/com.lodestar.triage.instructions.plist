@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Runs the instructions Lukas types on Companion triage rows (Tell Claude, key t): every 2 minutes
+  bin/triage_instructions.py dispatches one `claude -p` per pending line of
+  ~/dev/.lodestar/triage/instructions.jsonl (read mail/calendar, create drafts only; never sends).
+  Model read from the environment at call time (genai_env.adopt_claude_code_env). Exits at once
+  when nothing is pending. Install with bin/install_triage_instructions.sh.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lodestar.triage.instructions</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@PY@</string>
+        <string>@LODESTAR@/bin/triage_instructions.py</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>@HOME@/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string>
+        <key>LODESTAR_RUNTIME</key>
+        <string>triage-instructions</string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>120</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>StandardOutPath</key>
+    <string>@LOGS@/lodestar-triage-instructions.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOGS@/lodestar-triage-instructions.err</string>
+</dict>
+</plist>

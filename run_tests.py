@@ -8,6 +8,19 @@ Python 3.9-compatible — same constraints as bin/ itself, since launchd invokes
 Usage:
     ./run_tests.py            # everything
     ./run_tests.py frontmatter journal   # only matching test modules
+    ./run_tests.py --system   # SYSTEM tests only: the installer's gate
+    ./run_tests.py --deployment   # only the tests that assert THIS deployment
+
+🔴 **WHY `--system` EXISTS.** `bin/install_sync_agent.sh` used to gate the install on the whole
+suite, so on a second person's laptop 137 of 5458 tests failed — because they assert THIS
+deployment's fleet, not because his machine was broken — and he installed the sweep LaunchAgent
+by hand. A gate only the owner can pass is a gate that gets bypassed. `--system` is the subset
+that is true on any deployment, and that is what the installer gates on now.
+
+The split is `tests/deployment_tests.py`: a test marked by one of its decorators is a DEPLOYMENT
+test, excluded here and skipped-with-its-reason on a foreign deployment. Nothing is weakened to
+get into the subset — `tests/test_system_subset.py` is the guard, and it checks the subset
+against a real foreign clone (`bin/foreign_deployment.py`) rather than trusting the marks.
 """
 
 import os
@@ -36,7 +49,28 @@ if os.environ.get("LODESTAR_ALLOW_GUI") != "1":
     _conftest.pytest_configure(None)
 
 
+def _filter(suite, keep):
+    """A flat suite of every test in `suite` for which `keep(test)` is true."""
+    out = unittest.TestSuite()
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            out.addTests(_filter(item, keep))
+        elif keep(item):
+            out.addTest(item)
+    return out
+
+
 def main(argv):
+    argv = list(argv)
+    want = None
+    for flag, which in (("--system", "system"), ("--deployment", "deployment")):
+        if flag in argv:
+            argv.remove(flag)
+            if want:
+                print("--system and --deployment are opposites; pick one", file=sys.stderr)
+                return 2
+            want = which
+
     loader = unittest.TestLoader()
     if argv:
         names = ["tests.test_%s" % a if not a.startswith("test_") else "tests.%s" % a
@@ -50,6 +84,27 @@ def main(argv):
                 print("skipped %s: %s" % (name, skip))
     else:
         suite = loader.discover(os.path.join(REPO_ROOT, "tests"), top_level_dir=REPO_ROOT)
+
+    if want:
+        from tests import deployment_tests
+        before = suite.countTestCases()
+        wanted = (want == "deployment")
+        suite = _filter(suite, lambda t: deployment_tests.is_deployment_test(t) == wanted)
+        kept = suite.countTestCases()
+        print("%s subset: %d of %d tests (%d are %s tests)"
+              % (want, kept, before, before - kept,
+                 "deployment" if want == "system" else "system"))
+        # 🔴 AN EMPTY SUBSET IS NOT A PASS. `unittest` reports zero tests as OK, so a marker
+        # bug or a bad filter would hand the installer a green gate that checked nothing —
+        # which is the "vacuous pass" this whole split exists to avoid. Exit 2 (could not
+        # look), never 0.
+        if kept == 0:
+            print("\nUNMEASURED: the %s subset is EMPTY. %d tests were discovered and every "
+                  "one of them was filtered out, so nothing was checked. A green run here "
+                  "would mean nothing. Fix the markers in tests/deployment_tests.py."
+                  % (want, before), file=sys.stderr)
+            return 2
+
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
 

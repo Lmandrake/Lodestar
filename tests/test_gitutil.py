@@ -167,6 +167,22 @@ class TestQuiescence(GitFixture):
         os.utime(path, (old, old))
         self.assertTrue(gitutil.quiescent(self.repo, 600))
 
+    def test_sweep_carried_status_files_do_not_unsettle_the_tree(self):
+        self._seed()
+        write(self.repo, "sync/bearing-status/x.json", "{}")
+        write(self.repo, "journal/2026-11-30/x-11.heartbeat", "hb")
+        self.assertTrue(gitutil.quiescent(self.repo, 600))
+        write(self.repo, "docs/x.md", "fresh")
+        self.assertFalse(gitutil.quiescent(self.repo, 600))
+
+    def test_only_the_named_board_paths_are_sweep_carried(self):
+        self.assertTrue(gitutil.is_sweep_carried("sync/bearing-status/box-a.json"))
+        self.assertTrue(gitutil.is_sweep_carried("journal/2026-11-30/box-a-11.heartbeat"))
+        for path in ("sync/registry.md", "sync/bearing-status/deep/x.json",
+                     "journal/2026-11-30/event.json", "journal/x.heartbeat",
+                     "docs/bearing-status/x.json"):
+            self.assertFalse(gitutil.is_sweep_carried(path), path)
+
     def test_newest_mtime_ignores_gitignored_churn(self):
         # An ignored build dir must not hold a repo permanently non-quiescent.
         self._seed()

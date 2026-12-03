@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Bearing, headless: one cycle every 10 minutes (bin/bearing_cycle.py). Install with
+  bin/install_bearing_agent.sh. Lukas's ruling 2026-10-13: "Make it a background job."
+
+  - LAPTOP ONLY. bin/bearing_cycle.py exits at once on any machine but the one holding the
+    `bearing` duty in machines.md: Bearing's cursors, pending file and filed-ledger are machine-local, so a
+    second machine would re-file and re-DM everything. The installer refuses elsewhere too.
+  - 600 s is the tick, not the cadence: bearingstate's due gate decides when real work
+    happens, so most ticks read one JSON file and exit.
+  - StartInterval, not StartCalendarInterval: a tick missed while the lid is shut fires once
+    on wake (launchd coalesces), which is exactly "catch up when awake". No caffeinate needed.
+  - The binary inside ~/Applications/LodestarBearing.app, NOT brew python: TCC judges the .app
+    (Full Disk Access granted 2026-10-20, so iMessage's chat.db reads under launchd) and the grant
+    survives brew upgrades. ‑‑force: the launcher otherwise refuses without
+    Accessibility, which Bearing does not need. The app runs ~/ClaudeWork/lodestar/bearing-cycle.sh
+    (source: sync/bearing-cycle.sh), which execs ~/ClaudeWork/python/py on bin/bearing_cycle.py. bin/ is stdlib-only.
+  - PATH lists Homebrew for git (selfsync pull/push of priority/items.md). The gateway token
+    helper sets its own PATH for uv; ANTHROPIC_BASE_URL is read from ~/.claude/settings.json.
+  - Silent stdout by design; the record of every run is ~/dev/.lodestar/bearing-cycle.log.jsonl
+    (counts only, trimmed). Only real errors reach the .err file.
+  - Kill switch: touch ~/dev/.lodestar/bearing.pause
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lodestar.bearing</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>@APPS@/LodestarBearing.app/Contents/MacOS/LodestarBearing</string>
+        <string>--force</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>LODESTAR_RUNTIME</key>
+        <string>bearing</string>
+    </dict>
+
+    <key>StartInterval</key>
+    <integer>600</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>@LOGS@/lodestar-bearing.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOGS@/lodestar-bearing.err</string>
+
+    <!-- Standard, not Background (2026-10-22): at Darwin-BG on this Laptop a 86 ms CPU chunk
+         took 30 s and each exec 2.7 s (vs 0.26 s), so cycles hit 20 s git timeouts and 15-min
+         watchdog stalls. Machinist knowledge/laptop-responsiveness-2026-10-22.md section 6. -->
+    <key>ProcessType</key>
+    <string>Standard</string>
+</dict>
+</plist>

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The HOST flight recorder as its own process (bin/hostrecd.py run), separated from the
+  Companion collector on 2026-11-11 so its 10 s cadence stops sharing that process's GIL.
+  Measured reason and the owner's ruling: bin/hostrecd.py's module docstring. Install with
+  bin/install_hostrecd.sh.
+
+  ProcessType Interactive, NOT Standard: Standard lets launchd throttle a job under load, which
+  is exactly when this recorder must keep its cadence, and is the whole point of the move.
+  KeepAlive: a recorder that died leaves a stale host-trace.json that looks fresh for a while,
+  so a crash is restarted rather than noticed later. Its lock (~/dev/.lodestar/hostrecd.lock)
+  keeps a restarted copy from doubling up, and reclaims the lock of a pid that is gone.
+  Note the single dash in this comment is deliberate: a bare double dash parses under
+  plutil -lint and dies in expat, which cost an evening on 2026-11-10.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lodestar.hostrec</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@PY@</string>
+        <string>@LODESTAR@/bin/hostrecd.py</string>
+        <string>run</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string>
+        <key>LODESTAR_RUNTIME</key>
+        <string>hostrec</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>@LOGS@/lodestar-hostrec.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOGS@/lodestar-hostrec.err</string>
+</dict>
+</plist>

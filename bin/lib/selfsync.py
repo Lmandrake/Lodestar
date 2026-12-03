@@ -15,12 +15,12 @@ from . import gitutil, paths, proseguard, pushguard
 
 
 def available(root: Optional[str] = None) -> bool:
-    return gitutil.is_repo(root or paths.root())
+    return gitutil.is_repo(root or paths.data_root())
 
 
 def pull(root: Optional[str] = None) -> Tuple[bool, str]:
     """Pull with rebase. Returns (ok, note)."""
-    repo = root or paths.root()
+    repo = root or paths.data_root()
     if not available(repo):
         return True, "not a git repo — skipping pull"
     if not gitutil.has_upstream(repo):
@@ -53,7 +53,7 @@ def receive(root: Optional[str] = None) -> Tuple[bool, str]:
     HEAD when that is a pure fast-forward over a tracked-clean tree; anything else is left for
     Lodestar's own row later in the same sweep, which flags it if it needs a human.
     """
-    repo = root or paths.root()
+    repo = root or paths.data_root()
     if not available(repo):
         return True, "not a git repo — skipping pull"
     if not gitutil.has_upstream(repo):
@@ -99,7 +99,7 @@ def commit_and_push(
     board commands should stay scoped so a developer's half-finished edit to bin/ is never
     committed as a side effect of touching a loop.
     """
-    repo = root or paths.root()
+    repo = root or paths.data_root()
     if not available(repo):
         return True, "not a git repo — skipping commit"
 

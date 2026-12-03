@@ -43,6 +43,7 @@ import lifecycle
 from lib import (freshness, paths, plans, satellites,  # noqa: E402
                  tombstones, transitions)
 from tests import needs_private  # noqa: E402
+from tests import deployment_tests
 
 PUBLIC = "https://github.com/example/repo.git"
 INTERNAL = "git@internal.example.com:example/repo.git"
@@ -826,6 +827,7 @@ class RenameRemoteSyncTest(ExecutorTestCase):
         self.assertFalse(os.path.isdir(new))
 
     @needs_private("sync/registry.md")
+    @deployment_tests.this_registry_id('opencodecli')
     def test_declared_remote_reads_the_real_registry_and_never_guesses(self):
         """The live row is the fixture here: a wrong id must yield "" rather than a computed URL."""
         self.assertEqual("", lifecycle.declared_remote("no-such-repo-id-exists"))

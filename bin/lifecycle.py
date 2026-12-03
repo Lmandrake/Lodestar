@@ -93,6 +93,19 @@ COMPLETE = "complete"
 #: recorded as a completion (that would overwrite the evidence that it once converged).
 REAPPEARED = "reappeared"
 
+#: A plan authored by a machine that is not part of THIS deployment — see
+#: `plans.authoring_deployment` for the 2026-11-17 incident, and
+#: `LODESTAR_SCOPE_LIFECYCLE_PLANS_TO_ONE_DEPLOYMENT`.
+#:
+#: 🔴 A SUCCESS status, and that is a decision rather than an oversight. A second person's
+#: board carries ~32 of the first person's approved `all`-scoped rows for ever, and the
+#: condition is correct, permanent and needs nothing from anybody. Flagging each one every hour
+#: would make his sweep report a standing fault that can never be cleared — the exact
+#: noise failure already recorded against `mail-reconcile` on a deployment with no mail. It is
+#: reported in full and it is not a fault. The case that DOES flag is the one where we cannot
+#: tell (`refused`), because that one needs a human to write a missing cell.
+FOREIGN = "foreign"
+
 #: Kinds whose plan `new` cell is NOT a filesystem path, so `tilde()` must never touch it.
 #: `rehome` carries a git URL and `purge` carries a hosted-repository coordinate. CLAUDE.md
 #: §7 records what `tilde()` did to the first of those: `os.path.abspath` resolved the URL
@@ -145,22 +158,34 @@ def tilde(path):
     return absolute
 
 
-def local(path, dev_root=None):
+def local(path, project_roots=None):
     """The stored (`~`-relative) form resolved for THIS machine. Expand at use, never at store.
 
-    The dev root ITSELF is resolved through a symlink, and nothing below it is. On tower
-    `~/dev` is a declared symlink to `/mnt/d/<user>/dev`, so every expanded path passed through
-    it and relocate's `symlinked-destination` guard refused every rename there for ever
-    (RimMandrake, 2026-09-30). That guard exists for a link *inside* the tree that would
-    redirect a move; the machine's own root is not that, so it is canonicalised here and the
-    guard keeps its full force below it.
+    A project ROOT is resolved through a symlink, and nothing below it is. On tower `~/dev` is
+    a declared symlink to `/mnt/d/<user>/dev`, so every expanded path passed through it and
+    relocate's `symlinked-destination` guard refused every rename there for ever (RimMandrake,
+    2026-09-30). That guard exists for a link *inside* the tree that would redirect a move; a
+    machine's own project root is not that, so it is canonicalised here and the guard keeps its
+    full force below it.
+
+    The roots come from the parents `sync/registry.md`'s own rows name (`paths.project_roots`),
+    because `dev_root` is retired — a project is tracked wherever it lives, so the symlinked
+    root that must be canonicalised may be any of several. A `project_roots` argument (one path
+    or an iterable) still wins, which is the seam every lifecycle test uses.
     """
     if not path:
         return path
     expanded = os.path.expanduser(path)
-    root = dev_root or os.path.expanduser("~/dev")
-    if os.path.islink(root) and (expanded == root or expanded.startswith(root + os.sep)):
-        return os.path.realpath(root) + expanded[len(root):]
+    if project_roots is None:
+        roots = paths.project_roots("~/dev")
+    elif isinstance(project_roots, str):
+        roots = [project_roots]
+    else:
+        roots = list(project_roots)
+    for root in roots:
+        root = os.path.expanduser(root)
+        if os.path.islink(root) and (expanded == root or expanded.startswith(root + os.sep)):
+            return os.path.realpath(root) + expanded[len(root):]
     return expanded
 
 
@@ -522,6 +547,26 @@ def cmd_approve(args):
         print("No plan %r. `status` lists what exists." % args.plan_id)
         return 1
 
+    # 🔴 The same scope question as `_converge_one`'s, asked here because this is the OTHER
+    # door. Approving a foreign plan writes a row into `approvals.md`, which travels — so on a
+    # fork it would both arm the plan locally and push an approval for another fleet's act back
+    # upstream. And the consequence block this command exists to print is computed from THIS
+    # deployment's `machines.md`, so for a foreign plan it would describe the wrong fleet
+    # entirely: a human would be approving a sentence that is not true anywhere.
+    verdict = plans.authoring_deployment(plan, machine.roles())
+    if verdict != plans.AUTHOR_OURS:
+        print("REFUSED: plan %s was authored by %r, and this deployment %s. An approval "
+              "travels in git, so approving another deployment's plan here would arm it on "
+              "this fleet AND offer that approval back to the fleet that owns it. The "
+              "fleet-wide consequence this command prints is computed from %s, so for a plan "
+              "from another fleet it would describe the wrong machines. Propose the plan here "
+              "if this act is wanted on this deployment."
+              % (plan.plan_id, plan.created_by or "(nothing)",
+                 "cannot place that machine (see `machines.md`)"
+                 if verdict == plans.AUTHOR_UNKNOWN else "does not list that machine",
+                 paths.machines_file()))
+        return 1
+
     existing = plans.load_approvals().get(plan.plan_id)
     if existing is not None:
         ok, why = plans.approved(plan, {plan.plan_id: existing})
@@ -578,9 +623,19 @@ def cmd_status(args):
         print("\n🔴 completion store UNREADABLE: %s" % exc)
         return 1
 
+    fleet_keys = machine.roles()
     for plan_id, plan in sorted(store.items()):
         ok, why = plans.approved(plan, approvals)
         print("\n%s  %s %s" % (plan_id, plan.kind, plan.repo_id))
+        # Shown for every plan, not only a foreign one, because "approved" alone is the line
+        # that misled: an approved `all`-scoped row reads as pending-everywhere until the
+        # author is named beside it.
+        verdict = plans.authoring_deployment(plan, fleet_keys)
+        print("   authored by: %s — %s" % (plan.created_by or "(nothing)", {
+            plans.AUTHOR_OURS: "this deployment",
+            plans.AUTHOR_FOREIGN: "ANOTHER DEPLOYMENT, so this machine will never execute it",
+            plans.AUTHOR_UNKNOWN: "UNPLACEABLE, so converge will refuse it rather than guess",
+        }[verdict]))
         print("   approved: %s — %s" % ("yes" if ok else "NO", why))
         retired, reason = completions.retires(
             done.get(plan_id), plans.fingerprint(plan), _row_for(plan.repo_id) is not None)
@@ -616,6 +671,38 @@ def _converge_one(plan, dry_run, armed=False, runner=None):
     ever starting.
     """
     lines = []
+
+    # 🔴 DEPLOYMENT SCOPE FIRST, ABOVE EVERYTHING — including the registry lookup, the
+    # completion store and the lock. A plan another deployment authored is not this
+    # deployment's business AT ALL: nothing about it is read, recorded, or acted on here. See
+    # `plans.authoring_deployment` for the 2026-11-17 incident this closes — an approved
+    # `Machines: all` rehome crossing a fork into a second person's install and repointing his
+    # own board's origin at the first person's repository.
+    verdict = plans.authoring_deployment(plan, machine.roles())
+    if verdict == plans.AUTHOR_FOREIGN:
+        return FOREIGN, [
+            "authored by %s, which is not a machine of this deployment (%s lists %s). "
+            "`Machines: %s` means every machine of the deployment that AUTHORED the plan, "
+            "never every machine in the world — so nothing here was read or touched. If this "
+            "plan really is for this deployment, add that machine to %s; if the board was "
+            "forked, this row belongs to the other fleet and this line is the correct outcome "
+            "for ever."
+            % (plan.created_by, paths.machines_file(),
+               ", ".join(sorted(machine.roles())) or "(nothing)",
+               ",".join(plan.machines) or "(none)", paths.machines_file())]
+    if verdict == plans.AUTHOR_UNKNOWN:
+        # 🔴 Loud, not quiet, and deliberately NOT the `foreign` outcome. "Could not place the
+        # author" is a third answer: treating it as foreign would skip every plan on the fleet
+        # the moment `machines.md` could not be read, and report a clean sweep while doing it.
+        why = ("its `Created by` cell is empty" if not (plan.created_by or "").strip()
+               else "this deployment's machine list is empty or unreadable")
+        return "refused", [
+            "REFUSED: cannot tell whether this deployment authored this plan — %s. A plan is "
+            "executed only when its author is a machine of this deployment, and that question "
+            "has no answer here. Write the authoring machine key into the plan's `Created by` "
+            "cell, or fix %s. Refused rather than skipped: a scope check that cannot see must "
+            "say so, never quietly decline work that may be ours." % (why, paths.machines_file())]
+
     row = _row_for(plan.repo_id)
     role, key = machine.role(), machine.key()
     fingerprint = plans.fingerprint(plan)
@@ -1616,7 +1703,12 @@ def cmd_converge(args):
         # re-recorded: the record it was read from is already on disk and rewriting it would
         # move `at` on every sweep for no new fact.
         if not args.dry_run:
-            if status not in (COMPLETE, REAPPEARED):
+            # `FOREIGN` joins the no-record set for a different reason than the other two: a
+            # completion is a record of what THIS deployment did about a plan, and a plan from
+            # another deployment is not ours to hold an opinion about. Recording one would also
+            # put it in this machine's committed receipt, where a reader would have to work out
+            # whether it meant "done" or "not mine".
+            if status not in (COMPLETE, REAPPEARED, FOREIGN):
                 completions.record(plan.plan_id, plan.repo_id, plans.fingerprint(plan), status)
             if status_changed(plan.plan_id, status):
                 journal.append(LOOP, "lifecycle",

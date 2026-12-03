@@ -35,6 +35,7 @@ import unittest
 import lifecycle
 from lib import journal, mdtable, paths, plans, registry
 from tests import needs_private, real_key  # noqa: E402
+from tests import deployment_tests
 
 PUBLIC = "git@github.com:example/Thing.git"
 INTERNAL = "git@git.private.example:mandrake/Thing.git"
@@ -569,6 +570,7 @@ class RenameNoLongerRollsBackTest(BoardTestCase):
 
 
 @needs_private("sync/registry.md")
+@deployment_tests.this_fleet_role('desktop')
 class RealRegistryShapeTest(unittest.TestCase):
     """The writer, against a COPY of the live `sync/registry.md`. Read-only on the real file.
 

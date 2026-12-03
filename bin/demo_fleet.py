@@ -40,8 +40,8 @@ RENAME_PLAN = "rename-fieldnotes-demo"
 # --- the seed -------------------------------------------------------------------------------
 
 #: 🔴 THE DEMO FLEET'S OWN DEPLOYMENT CONFIG, and the reason it exists is a measured bug. Since
-#: 2026-11-17 (`LODESTAR_GENERALIZE_WHOLE_SYSTEM_FOR_ITS_SECOND_HUMAN`) `skillclone.dev_root()`
-#: reads `sync/deployment.json` instead of defaulting to `~/dev`, and `Fleet.env()` redirected
+#: 2026-11-17 (`LODESTAR_GENERALIZE_WHOLE_SYSTEM_FOR_ITS_SECOND_HUMAN`) the deployment loader
+#: reads `sync/deployment.json` instead of defaulting to a literal, and `Fleet.env()` redirected
 #: HOME, LODESTAR_ROOT and the state dir but NOT `LODESTAR_DEPLOYMENT_CONFIG` -- so every sweep
 #: in the tour read the HOST's config, which is the same leak `--second-identity` exists to
 #: catch, one layer lower. In a tree that has no host config (the public export, a bare clone)
@@ -55,7 +55,6 @@ DEMO_DEPLOYMENT = {
     "_comment": "The demo fleet's own deployment, invented for bin/demo_fleet.py --tour. "
                 "Nothing here resolves to the machine running the demo.",
     "owner_name": "Demo Owner",
-    "dev_root": "@HOMEDIR@/dev",
     "checkout_root": "@HOMEDIR@/checkout",
     "logs_dir": "@HOMEDIR@/logs",
     "apps_dir": "@HOMEDIR@/Applications",
@@ -121,8 +120,7 @@ One machine, which therefore holds every singleton duty.
 
 SECOND_DEPLOYMENT = {
     "_comment": "A second person's deployment, invented for bin/demo_fleet.py --second-identity.",
-    "owner_name": "Dana Rivers",
-    "dev_root": "~/dev",
+    "owner_name": "A Second Person",
     "checkout_root": "~/checkout",
     "logs_dir": "~/Library/Logs",
     "apps_dir": "~/Applications",
@@ -166,8 +164,8 @@ SECOND_PRIVATE_STORE = {
     "ref_tag": "hisorg",
     "pointer_prefix": "Prose for this lives in his private store: ",
     "address_domains": ["his-employer.invalid"],
-    "owner_addresses": ["dana.rivers@his-employer.invalid"],
-    "public_email": "dana.rivers@example.invalid",
+    "owner_addresses": ["second.person@his-employer.invalid"],
+    "public_email": "second.person@example.invalid",
     "org_words": ["hisorg"],
     "legacy_root_env": [],
 }
@@ -358,11 +356,11 @@ def write_seed(dest):
 # --- the sandbox ----------------------------------------------------------------------------
 
 class Fleet:
-    def __init__(self, workdir, out=sys.stdout):
+    def __init__(self, workdir, out=None):
         self.work = os.path.realpath(workdir)
         self.remotes = os.path.join(self.work, "remotes")
         self.seed = os.path.join(self.work, "seed")
-        self.out = out
+        self.out = out if out is not None else sys.stdout
         self.result = {"workdir": self.work}
 
     # paths
@@ -390,10 +388,10 @@ class Fleet:
             "LODESTAR_STATE_DB": os.path.join(state, "state.db"),
             "AGENT_STORAGE_ROOT": os.path.join(home, "agent-storage"),
             "LODESTAR_PRIVATE_ROOT": os.path.join(self.work, "missing-private-store"),
-            # 🔴 THE SANDBOX'S OWN DEPLOYMENT CONFIG, never the host's. Without this line
-            # `skillclone.dev_root()` reads whatever config the running machine has -- the host's
-            # `~/dev` in this checkout, a `ConfigError` in a tree that has none (the public
-            # export). See DEMO_DEPLOYMENT for the measurement.
+            # 🔴 THE SANDBOX'S OWN DEPLOYMENT CONFIG, never the host's. Without this line the
+            # deployment loader reads whatever config the running machine has -- the host's in
+            # this checkout, a `ConfigError` in a tree that has none (the public export). See
+            # DEMO_DEPLOYMENT for the measurement.
             "LODESTAR_DEPLOYMENT_CONFIG": os.path.join(self.board(m), "sync", "deployment.json"),
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_TERMINAL_PROMPT": "0",
@@ -719,7 +717,7 @@ class SecondPerson:
     private-store config are all redirected inside the sandbox.
     """
 
-    def __init__(self, workdir, out=sys.stdout, leak_sibling_roots=False):
+    def __init__(self, workdir, out=None, leak_sibling_roots=False):
         #: `leak_sibling_roots` is the INVERSION of the present-but-different case, and exists
         #: only so a test can watch the verdict refuse: his config's present sibling repos are
         #: rewritten to THIS deployment's roots, which really exist on this machine, so the
@@ -727,7 +725,7 @@ class SecondPerson:
         #: root is it?". Never pass it in a real run; `--second-identity` never does.
         self.work = os.path.realpath(workdir)
         self.home = os.path.join(self.work, "home")
-        self.out = out
+        self.out = out if out is not None else sys.stdout
         self.leak_sibling_roots = leak_sibling_roots
         self.result = {"workdir": self.work, "owner": SECOND_DEPLOYMENT["owner_name"],
                        "leak_sibling_roots": leak_sibling_roots}
@@ -806,7 +804,7 @@ class SecondPerson:
         os.makedirs(os.path.join(self.home, "dev"), exist_ok=True)
         os.makedirs(os.path.join(self.home, ".claude", "skills"), exist_ok=True)
         with open(os.path.join(self.home, ".gitconfig"), "w", encoding="utf-8") as handle:
-            handle.write("[user]\n\tname = Dana Rivers\n\temail = dana@example.invalid\n"
+            handle.write("[user]\n\tname = A Second Person\n\temail = second-person@example.invalid\n"
                          "[init]\n\tdefaultBranch = main\n")
         board = self.board()
         for sub in ("sync", "journal", "tickets", "claude", "priority"):
@@ -838,6 +836,23 @@ class SecondPerson:
         with open(os.path.join(board, "sync", "private-store.json"), "w",
                   encoding="utf-8") as handle:
             json.dump(SECOND_PRIVATE_STORE, handle, indent=1)
+        # 🔑 AND HIS STORE ITSELF, MATERIALISED — step 0 of the install, done here because he
+        # does it there. Until 2026-11-18 this sandbox wrote the config above and created no
+        # store at all, which `bin/private_store_check.py` then read correctly as NOT_CLONED and
+        # the preflight as one BLOCKED row. The config was the only thing under test, so the
+        # absence had been invisible; it is a real absence, and the honest fix is to give him the
+        # store his config names rather than to exempt the check. A git checkout whose only
+        # remote is on HIS private host, holding Lodestar's directory shape and no records:
+        # `privatestore.status()` reads that as EMPTY, which is what a correct fresh install is.
+        store = os.path.expanduser(SECOND_PRIVATE_STORE["root"].replace("~", self.home, 1))
+        sys.path.insert(0, BIN)
+        from lib import privatestore
+        privatestore.scaffold(store)
+        for argv in (["git", "init", "-q", "-b", "main"],
+                     ["git", "remote", "add", "origin",
+                      "git@%s:hisname/his-private.git" % SECOND_PRIVATE_STORE["host"]]):
+            subprocess.run(argv, cwd=store, env=self.env(), stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
         # His registry: the board itself, on HIS remote. One row, because the sweep refuses an
         # empty registry -- and rightly: a sweep with nothing to sweep is a misconfiguration.
         with open(os.path.join(board, "sync", "registry.md"), "w", encoding="utf-8") as handle:
@@ -878,13 +893,13 @@ class SecondPerson:
         self.say("\n1. His identity, read from HIS config")
         out, rc = self.code(
             "from lib import deployment as d\n"
-            "print('|'.join([d.owner_name(), d.dev_root(), d.interpreter('pinned'),\n"
+            "print('|'.join([d.owner_name(), d.checkout_root(), d.interpreter('pinned'),\n"
             "                d.github('handle'), d.github('board_repo'), d.slack('team'),\n"
             "                d.m365('client_id'), d.service_machine('bearing')]))")
         self.result["identity_rc"] = rc
         fields = out.split("|") if rc == 0 else []
         self.result["identity"] = fields
-        for name, value in zip(("owner", "dev_root", "pinned py", "gh handle", "board repo",
+        for name, value in zip(("owner", "checkout root", "pinned py", "gh handle", "board repo",
                                 "slack team", "m365 client", "bearing machine"), fields):
             self.say("  %-16s %s" % (name, value))
         if rc != 0:

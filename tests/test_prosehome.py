@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 from lib import privatestore, prosehome, tickets  # noqa: E402
 from tests.test_reckoning import make_checkout  # noqa: E402
 from tests import needs_private, real_home_key  # noqa: E402
+from tests import deployment_tests
 
 GITHUB = "git@github.com:someone/Thing.git"
 PRIVATE_URL = "git@git.private.example:someone/Thing.git"
@@ -84,6 +85,7 @@ class PlaceTest(ProseHomeBase):
         self.assertEqual((got.where, got.path), (prosehome.WITHHELD, None))
 
     @needs_private("machines.md")
+    @deployment_tests.this_fleet_role('home')
     def test_tower_without_a_checkout_writes_in_the_repo(self):
         os.environ["LODESTAR_PRIVATE_ROOT"] = os.path.join(self.d, "absent")
         os.environ["LODESTAR_MACHINE"] = real_home_key()

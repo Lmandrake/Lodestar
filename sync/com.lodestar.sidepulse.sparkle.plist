@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Lodestar's live SidePulse sparkle (bin/sidepulse_sparkle.py, "Option 3, adaptive hybrid"): compiles
+  windows of a 100 ms sparkle stream (SidePulse sparkle.py) and sends them via sidepulsed `show` with a
+  long keep, so the card goes on looping if this loop stalls. Colour = agent CPU shares, motion = CPU
+  busy, red = load_levels overload/danger, waiting sessions blink 5 Hz on LEDs 0.. Stdlib, no model
+  calls, no subprocess in the loop. Pause: touch ~/dev/.lodestar/sidepulse-sparkle.off, or put
+  `clarity` in ~/dev/.lodestar/sidepulse-mode. Standard, not Background: at Background a python
+  process here sat runnable for 15 min without starting (2026-10-22). Install: bin/install_sidepulse_sparkle.sh.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lodestar.sidepulse.sparkle</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@PY@</string>
+        <string>@LODESTAR@/bin/sidepulse_sparkle.py</string>
+        <string>--intensity</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string>
+        <key>LODESTAR_RUNTIME</key>
+        <string>sidepulse-sparkle</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>20</integer>
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>@LOGS@/lodestar-sidepulse-sparkle.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOGS@/lodestar-sidepulse-sparkle.err</string>
+</dict>
+</plist>

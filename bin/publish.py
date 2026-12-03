@@ -75,6 +75,11 @@ def cmd_review(args) -> int:
     print("%s: cold read %s, %d finding(s) over %d slice(s); %d binary file(s) unread; prompt v%d %s"
           % (args.repo, rec["verdict"], rec["findings"], rec["slices"], len(rec["binaries_unread"]),
              rec["prompt_version"], rec["prompt_sha256"][:12]))
+    raw_findings = rec.get("raw_findings", rec["findings"])
+    if raw_findings != rec["findings"]:
+        print("deduped: %d raw -> %d unique (%d duplicate(s), %d rendered-copy, %d scrub-placeholder)"
+              % (raw_findings, rec["findings"], rec.get("deduped_duplicates", 0),
+                 rec.get("suppressed_rendered", 0), rec.get("suppressed_placeholders", 0)))
     if rec["mode"] == "incremental":
         print("incremental: read %d changed file(s); %d unchanged file(s) inherit the verdict of "
               "release %s" % (len(rec["files_read"]), len(rec["inherited"]),

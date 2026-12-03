@@ -47,6 +47,17 @@ class GuardTest(unittest.TestCase):
         ]:
             self.assertIsNotNone(guard.decide(cmd), cmd)
 
+    def test_harvest_file_removal_allowed_only_alone(self):
+        for cmd in ("git rm handoffs/harvest_2026-11-19.md",
+                    "git -C /r/repo rm -q handoffs/harvest_a.md handoffs/harvest_b.md"):
+            self.assertIsNone(guard.decide(cmd), cmd)
+        for cmd in ("git rm handoffs/SOLO_HANDOFF_202611190354.md",
+                    "git rm handoffs/harvest_a.md handoffs/SOLO_HANDOFF_1.md",
+                    "git rm handoffs/harvest_a.md; rm handoffs/SOLO_HANDOFF_1.md",
+                    "git rm handoffs/harvest_a.md && git rm handoffs/SOLO_HANDOFF_1.md",
+                    "rm handoffs/harvest_a.md"):
+            self.assertIsNotNone(guard.decide(cmd), cmd)
+
     def test_allows_harmless_and_sanctioned(self):
         for cmd in [
             "ls handoffs/",
@@ -58,6 +69,92 @@ class GuardTest(unittest.TestCase):
             "mv notes.md archive/",
         ]:
             self.assertIsNone(guard.decide(cmd), cmd)
+
+    # --- heredoc bodies (2026-11-19 false refusal) ---
+    def _fixture(self):
+        with open(os.path.join(REPO, "tests", "fixtures", "handoff_guard_heredoc_cmd.txt")) as h:
+            return h.read()
+
+    def test_verbatim_refused_command_is_allowed(self):
+        self.assertIsNone(guard.decide(self._fixture()))
+
+    def test_heredoc_prose_and_words_allowed(self):
+        for cmd in [
+            "python3 - <<'EOF'\nd = {}\nd['handoffs'] = 1\nprint('rm handoffs/a, then mv handoffs/b')\n"
+            "s = 'x'.replace('handoffs', 'h')\n(root / '.git').rmdir()\nEOF",
+            "python3 <<EOF\n# we never unlink handoffs/ here\nprint('rmdir handoffs')\nEOF",
+            "python3 - <<'EOF'\nrm handoffs/a.md is what the guard forbids\nEOF",
+            'grep -rn "rm handoffs" docs/',
+            'echo "do not rm handoffs/x"',
+            'git commit -m "stop deleting handoffs/ by hand: rm handoffs/a.md is refused"',
+            "git commit -m 'x' -m 'unlink handoffs'",
+            "cat <<'EOF'\nrm -rf handoffs\nEOF",
+        ]:
+            self.assertIsNone(guard.decide(cmd), cmd)
+
+    def test_heredoc_real_calls_still_refused(self):
+        for cmd in [
+            "python3 - <<'EOF'\nimport shutil\nshutil.rmtree('state/handoffs')\nEOF",
+            "python3 <<EOF\nimport os\nos.remove('handoffs/A.md')\nEOF",
+            "python3 - <<'EOF'\nfrom pathlib import Path\nPath('x/handoffs/A.md').unlink()\nEOF",
+            "python3 - <<'EOF'\nimport os\np = 'handoffs/A.md'\nos.rename(p, '/tmp/a')\nEOF",
+            "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['rm', 'handoffs/A.md'])\nEOF",
+            "python3 - <<'EOF'\nimport os\nos.system('rm handoffs/A.md')\nEOF",
+            "bash <<'EOF'\nrm handoffs/A.md\nEOF",
+            "perl <<'EOF'\nsystem(\"rm handoffs/A.md\");\nEOF",
+            "sh <<EOF\nrm handoffs/A.md\nEOF",
+            "git rm handoffs/A.md",
+            "rm infrastructure/state/handoffs/X.md",
+            "rm -rf handoffs",
+            "find handoffs -name '*.md' -delete",
+            "python3 -c \"import os; os.remove('handoffs/A.md')\"",
+        ]:
+            self.assertIsNotNone(guard.decide(cmd), cmd)
+
+    def test_cd_into_handoffs_then_delete_refused(self):
+        for cmd in [
+            "cd handoffs && rm A.md",
+            "cd ~/dev/Foo/handoffs; rm -f A.md",
+            "cd infrastructure/state/handoffs\nmv A.md /tmp/",
+            "(cd handoffs && rm A.md)",
+            "pushd handoffs && git rm A.md",
+            "cd handoffs && find . -name '*.md' -delete",
+            "cd handoffs && python3 -c \"import os; os.remove('A.md')\"",
+            "cd handoffs/x && cd .. && rm A.md",
+            "cd ~/dev/Foo/handoffs/sub && cd .. && rm A.md",
+            "cd handoffs && cd sub && rm A.md",
+            "cd handoffs && cd . && rm A.md",
+            "cd handoffs && cd /tmp && cd - && rm A.md",
+            "pushd handoffs && pushd /tmp && popd && rm A.md",
+        ]:
+            self.assertIsNotNone(guard.decide(cmd), cmd)
+            self.assertTrue(guard._regex_hit(cmd), "regex fallback missed: " + cmd)
+
+    def test_cd_elsewhere_or_back_out_allowed(self):
+        for cmd in [
+            "cd src && rm A.md",
+            "cd handoffs && ls && cd .. && rm A.md",
+            "cd handoffs && cd /tmp && rm A.md",
+            "cd handoffs/x && cd ../.. && rm A.md",
+            "pushd handoffs && popd && rm A.md",
+            "cd handoffs && cat A.md",
+            "cd handoffs; git status",
+        ]:
+            self.assertIsNone(guard.decide(cmd), cmd)
+            self.assertFalse(guard._regex_hit(cmd), "regex fallback false positive: " + cmd)
+
+    def test_perl_unlink_call_refused(self):
+        for cmd in [
+            "perl <<'EOF'\nunlink('handoffs/A.md');\nEOF",
+            "perl -e \"unlink('handoffs/A.md')\"",
+            "ruby <<'EOF'\nFile.unlink('handoffs/A.md')\nEOF",
+            "node <<'EOF'\nrequire('fs').unlinkSync('handoffs/A.md')\nEOF",
+        ]:
+            self.assertIsNotNone(guard.decide(cmd), cmd)
+
+    def test_override_works_in_heredoc_command(self):
+        self.assertIsNone(guard.decide(
+            "python3 - <<'EOF'\nimport os\nos.remove('handoffs/A.md')\nEOF\n# handoff-delete-ok"))
 
     def test_override_token(self):
         self.assertIsNone(guard.decide("rm handoffs/a.md  # handoff-delete-ok"))

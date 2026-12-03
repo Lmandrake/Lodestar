@@ -4,7 +4,6 @@
     sync.py --dry-run     # report what would happen, change nothing
     sync.py               # do it
     sync.py --quiescence 10
-    sync.py --discover    # list repos under ~/dev that the registry does not know
     sync.py --pause [REPO] 8h --reason "big refactor" [--send-only]
     sync.py --resume [REPO]      # REPO is a registry name or a path; default: cwd
     sync.py --paused
@@ -45,11 +44,13 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from lib import (calroute, claudesettings, claudestatusline, clock, completions,  # noqa: E402
+from lib import (agent_storage, calroute, claudesettings, claudestatusline, clock, completions,  # noqa: E402
+                 meeting_prep,
                  conversations, duration, enroll, freshness, gitutil, heartbeat, hostaddr,
                  machine, mailreconcile, mirrors, paths, plans, proseguard, purge, pushguard, registry,
                  repopause, selfsync, skillclone, sweeplock, validate)
 import claudeconf  # noqa: E402
+import retired_trees  # noqa: E402
 
 #: The checkout this code runs from. The "am I the real checkout, not a fixture root" guards compare
 #: against it, so no checkout name or `~/dev` is written into code.
@@ -819,6 +820,7 @@ def sweep_one(entry, our_role: str, quiescence_minutes: int, dry_run: bool,
                 step = gitutil.rebase_onto_upstream(repo)
                 _note_lock(step, lock_notes)
                 resolved = 0
+                why = ""
                 if step.code != 0 and not step.lock_blocked:
                     step, resolved, why = resolve_remotes_rebase(repo, step)
                 if step.code != 0:
@@ -1041,6 +1043,24 @@ def lifecycle_step(dry_run: bool) -> Optional[Result]:
 
     approvals = plans.load_approvals()
     pending = [plan for plan in plan_store.values() if plans.approved(plan, approvals)[0]]
+
+    # 🔴 A plan another deployment authored is not work this sweep has, so it is not COUNTED as
+    # work either. `lifecycle._converge_one` already refuses to act on one (`plans.
+    # authoring_deployment`, and the 2026-11-17 incident behind it) — but a sweep that still
+    # reported "41 approved plan(s)" and printed 41 `foreign` blocks every hour would be item 8
+    # of LODESTAR_SMOOTH_INSTALL_FOR_THIRD_PERSON_LEARNED_ON_SECOND over again: a second
+    # person's board carries ~32 of these for ever, the condition is correct and permanent, and
+    # hourly noise about it teaches him to stop reading the report.
+    #
+    # Counted separately rather than dropped silently, because `[]` and "filtered some out" are
+    # different facts: when every approved plan belongs to another deployment this returns None
+    # (the same answer as "no plans"), and `lifecycle.py status` is where the full per-plan
+    # `authored by:` picture lives on demand. The alternative — inferring the filtering from a
+    # shorter list — is the collapse this estate keeps paying for.
+    fleet_keys = machine.roles()
+    foreign = [p for p in pending
+               if plans.authoring_deployment(p, fleet_keys) == plans.AUTHOR_FOREIGN]
+    pending = [p for p in pending if p not in foreign]
     if not pending:
         return None
 
@@ -1118,7 +1138,25 @@ def clone_step(entries, dry_run: bool, where: Optional[str] = None) -> Optional[
     # `adopt` matches on origin URL, and a renamed row has neither in common with the old
     # checkout. Stand aside and let the lifecycle converger do the rename: adopting in place
     # would record the old path and make the mismatch permanent, which Lukas ruled against.
-    inventory = skillclone.checkouts()
+    # 🔴 The scan roots come from the registry's own rows (`skillclone.scan_roots`), because
+    # `dev_root` is retired — a project is tracked wherever it lives. An inventory that could
+    # not be built is a REFUSAL, never an empty one: an empty inventory means "no checkout here
+    # holds this", so treating "could not look" as empty would clone a second copy of every
+    # repo already on disk.
+    scan = skillclone.scan_roots()
+    where_scanned = ", ".join(scan.roots) or scan.detail
+    if scan.status == skillclone.UNMEASURED:
+        return Result("clones", where_scanned, FLAGGED,
+                      "NOT cloned — could not derive where to look: %s" % scan.detail, [])
+    try:
+        inventory = skillclone.checkouts(scan.roots)
+    except skillclone.InventoryUnmeasured as error:
+        return Result("clones", where_scanned, FLAGGED,
+                      "NOT cloned — checkout inventory unmeasured: %s" % error, [])
+    # A root a row NAMES but which is not on disk: reported by name, and kept apart from
+    # mid-rename and from absence. A checkout there is unmeasured, not missing.
+    unreachable = ["unreachable registry root %s — any checkout there is unmeasured, not "
+                   "absent" % root for root in scan.missing]
     mid_rename = []
     missing = []
     for entry in absent:
@@ -1133,19 +1171,24 @@ def clone_step(entries, dry_run: bool, where: Optional[str] = None) -> Optional[
             "second checkout." % (entry.name, path, matched))
 
     if not missing:
-        return Result("clones", skillclone.dev_root(), FLAGGED,
-                      "%d row(s) mid-rename, nothing cloned" % len(mid_rename), mid_rename)
+        if not mid_rename and not unreachable:
+            return None
+        detail = "%d row(s) mid-rename, nothing cloned" % len(mid_rename)
+        if unreachable:
+            detail += "; %d registry root(s) unreachable" % len(unreachable)
+        return Result("clones", where_scanned, FLAGGED, detail, mid_rename + unreachable)
 
     name = "clones"
     try:
         mapping = skillclone.read_remotes()
         attempts = skillclone.clone_missing(missing, entries, mapping, dry_run=dry_run,
-                                            where=where, machine_key=here)
+                                            where=where, machine_key=here, roots=scan.roots)
     except Exception as error:  # cloning must never cost the sweep
-        return Result(name, skillclone.dev_root(), FLAGGED,
+        return Result(name, where_scanned, FLAGGED,
                       "clone step failed: %s" % error, [])
 
-    actions = mid_rename + ["%s: %s" % (attempt.name, attempt.detail) for attempt in attempts]
+    actions = mid_rename + unreachable + ["%s: %s" % (attempt.name, attempt.detail)
+                                          for attempt in attempts]
     cloned = [attempt for attempt in attempts if attempt.ok]
     adopted = [attempt for attempt in cloned if attempt.detail.startswith("adopted")]
     detail = "%d of %d absent repo(s) cloned this sweep" % (len(cloned) - len(adopted),
@@ -1154,9 +1197,11 @@ def clone_step(entries, dry_run: bool, where: Optional[str] = None) -> Optional[
         detail += ", %d adopted from an existing checkout" % len(adopted)
     if mid_rename:
         detail += ", %d held back mid-rename" % len(mid_rename)
-    if not attempts and not mid_rename:
+    if unreachable:
+        detail += ", %d registry root(s) unreachable" % len(unreachable)
+    if not attempts and not mid_rename and not unreachable:
         return None
-    return Result(name, skillclone.dev_root(),
+    return Result(name, where_scanned,
                   SYNCED if cloned else ABSENT, detail, actions)
 
 
@@ -1376,6 +1421,69 @@ def sense_files_step(dry_run: bool) -> Optional[Result]:
                   actions[:20] + problems[:20])
 
 
+def retired_trees_step(dry_run: bool) -> Optional[Result]:
+    """Run `retired_trees.py` once per sweep so a lingering retired checkout surfaces here,
+    rather than only when a person happens to look.
+
+    LODESTAR_CATCH_RETIRED_TREES_LINGERING_REMOTE_ALREADY_GONE: `bin/retired_trees.py` itself
+    was built and tested, but nothing ran it, which is exactly how eight retired trees (216 MB)
+    sat unreviewed from 2026-11-09 to 2026-11-18 while every one of their GitHub remotes was
+    deleted out from under them. The hourly sweep already runs on every tracked machine and
+    its FLAGGED rows already surface in `SYNC.md`, the Companion SYNC tile and the sweep's own
+    `--quiet` summary line — so a step here needs no new LaunchAgent, no new polling loop and
+    no new place for him to look.
+
+    Verdict mapping onto a `Result`, kept distinct the way `retired_trees.py` itself keeps its
+    exit codes distinct (never folding "could not look" into "nothing found" or "all clear"):
+
+      no trees on disk               -> None (nothing to report; not even a CLEAN row, same
+                                         as every other optional step above when it has
+                                         nothing to say)
+      every tree safe                -> SYNCED  ("3 tree(s), all REMOTE_PRESENT/BUNDLED")
+      a tree is REMOTE_GONE/AHEAD     -> FLAGGED (history exists ONLY in that checkout)
+      a tree is UNMEASURED and        -> FLAGGED (could not look is itself worth his
+      nothing worse                      attention, never silently treated as "fine")
+      the checker itself raised       -> FLAGGED, naming the exception (a broken reporter
+                                         must report, never crash the sweep nor read as clean)
+
+    Never on a dry run and never from a fixture-root sweep (every test board), same guard as
+    `mail_reconcile_step`/`sense_files_step`: this reads real agent-storage state and must not
+    be exercised by a test pretending to be a real machine. Runs even under `--only`: it costs
+    one `os.listdir` plus, at most, a few git subprocess calls per retired tree — nowhere near
+    the per-repo network traffic `--only` exists to narrow.
+    """
+    if dry_run:
+        return None
+    if os.path.realpath(paths.root()) != os.path.realpath(REAL_CHECKOUT):
+        return None
+    try:
+        root = agent_storage.root()
+    except agent_storage.AgentStorageUnset as error:
+        return Result("retired-trees", "(unset)", FLAGGED,
+                      "agent storage root not configured: %s" % error, [])
+    try:
+        found = retired_trees.trees(root)
+        results = [retired_trees.inspect(path, root) for path in found]
+    except Exception as error:  # a broken reporter must report, never crash the sweep
+        return Result("retired-trees", root, FLAGGED,
+                      "checker raised, checked nothing: %s" % error, [])
+    if not results:
+        return None
+    bad = [r for r in results if r["verdict"] in ("REMOTE_GONE", "REMOTE_AHEAD")]
+    unk = [r for r in results if r["verdict"] == "UNMEASURED"]
+    lines = ["%s: %s — %s" % (r["name"], r["verdict"], r["why"]) for r in results]
+    if bad:
+        detail = ("%d of %d retired tree(s) have history ONLY on this machine (remote gone "
+                  "or ahead) — bundle before deleting" % (len(bad), len(results)))
+        return Result("retired-trees", root, FLAGGED, detail, lines[:20])
+    if unk:
+        detail = ("%d of %d retired tree(s) could not be checked (UNMEASURED) — "
+                  "re-run where the remote can be reached" % (len(unk), len(results)))
+        return Result("retired-trees", root, FLAGGED, detail, lines[:20])
+    detail = "%d retired tree(s), all safe (REMOTE_PRESENT or a verified bundle)" % len(results)
+    return Result("retired-trees", root, SYNCED, detail, lines[:20])
+
+
 def claude_config_step(dry_run: bool) -> Result:
     """Back up ~/.claude into the repo, and converge CLAUDE.md where that is provably safe.
 
@@ -1491,7 +1599,7 @@ def claude_config_step(dry_run: bool) -> Result:
         # Root fix for the perpetually-dirty snapshot (2026-10-19): `is_source` withholds the
         # `.sh` snapshots from the generic commit, so commit what this step wrote, by name.
         try:
-            done = gitutil.commit_generated_snapshots(paths.root())
+            done = gitutil.commit_generated_snapshots(paths.data_root())
             if done:
                 actions.append("committed %d generated snapshot file(s)" % len(done))
         except Exception as error:
@@ -1627,14 +1735,18 @@ def enrollment_state(entries) -> Tuple[List[str], List[str], Dict[str, List[str]
     stamped — the failure mode CLAUDE.md names in capitals, because green tests plus no caller
     is indistinguishable from a working feature.
 
-    Conflicts are scanned across EVERY checkout under the dev root rather than only registered
-    ones: a `cp -R` duplicate normally sits beside the real checkout under a name the registry
-    has never heard of, and that is precisely the case worth surfacing.
+    Conflicts are scanned across EVERY checkout found under the registry-derived scan roots
+    (`skillclone.scan_roots`) rather than only registered ones: a `cp -R` duplicate normally
+    sits beside the real checkout under a name the registry has never heard of, and that is
+    precisely the case worth surfacing. The roots come from the parents the rows name, so a
+    project at any absolute path is covered and no tree root is configured anywhere.
+
+    🔴 An inventory that could NOT be built raises rather than reporting zero conflicts: an
+    empty conflict map means "looked and found none", and auto-stamping keys on it. `None` in
+    place of the conflict map would be a third state nothing reads, so the caller catches
+    `InventoryUnmeasured` and reports the cause instead of a clean bill of health.
     """
-    try:
-        found = enroll.conflicts([path for path, _ in skillclone.checkouts()])
-    except Exception:
-        found = {}
+    found = enroll.conflicts([path for path, _ in skillclone.checkouts()])
     enrolled = []  # type: List[str]
     unenrolled = []  # type: List[str]
     for entry in entries:
@@ -1701,7 +1813,8 @@ def report(results: List[Result], our_role: str, dry_run: bool,
            enrollment: Optional[Tuple[List[str], List[str], Dict[str, List[str]]]] = None,
            remote_audit: Optional[RemoteAudit] = None,
            mirror_outcomes: Optional[List[mirrors.Outcome]] = None,
-           stranded: Optional[List[Tuple[str, str, str]]] = None) -> str:
+           stranded: Optional[List[Tuple[str, str, str]]] = None,
+           push_mismatches_error: Optional[str] = None) -> str:
     ranked = sorted(results, key=lambda r: (ORDER.get(r.outcome, 9), r.name))
     icon = ICON
 
@@ -1834,7 +1947,9 @@ def report(results: List[Result], our_role: str, dry_run: bool,
                  "compared against the fetch URL by identity (`skillclone.same_remote`), not "
                  "string equality, so ssh vs. https for the same repo is never one of these.")
     lines.append("")
-    if push_mismatches:
+    if push_mismatches_error:
+        lines.append("🚩 **%s** — read nothing below as a clean result." % push_mismatches_error)
+    elif push_mismatches:
         for name, fetch_url, differing in push_mismatches:
             lines.append("- **%s** — fetch `%s`; push %s"
                          % (name, fetch_url, ", ".join("`%s`" % url for url in differing)))
@@ -2139,28 +2254,105 @@ def pause_command(args) -> int:
     return 0
 
 
-def discover(root: Optional[str] = None) -> List[Tuple[str, Optional[str], str]]:
-    """[(path, origin, note)] for checkouts under the dev root that no registry row names.
+#: 🔴 `--discover` AND `discover()` WERE RETIRED 2026-11-18, by the owner's ruling, and the
+#: capability is not to be rebuilt under another name. His words: *"I don't actually use the
+#: 'discover' aspect anyway. I don't just create a repo and not ask for it to be manually
+#: added... let's get rid of discovery. It's a surprising behavior anyway. Old idea, retire
+#: it."*
+#:
+#: What it did: listed git checkouts one level under the dev root that no `sync/registry.md`
+#: row named, as a report. It never wrote anything, which is also why it earned nothing — a
+#: registry row is added by a person asking for it, so a scan for repos nobody asked about
+#: answered a question that is never put.
+#:
+#: 🔑 **Two things it was mistaken for, which still exist and are NOT discovery:**
+#:
+#: - `skillclone.checkouts()` — the one-level dev-root glob itself. It stays, with four live
+#:   callers: `clone_step`'s mid-rename inventory (`former_instance`, the guard that stops a
+#:   renamed registry row producing a second checkout), `enroll.conflicts` in the sweep,
+#:   `bin/enroll_checkouts.py`, and `skillclone.adopt`. Each starts from a registry row and
+#:   asks "where is THIS repo"; none of them hunts for repos nobody registered.
+#: - `lib/untracked.py`'s `<dev root>/*/.lodestar-untracked` glob. [measured 2026-11-18:
+#:   markers found by that glob, 1; markers derivable from registry rows, 0.] An untracked
+#:   project is deliberately absent from the registry, so its marker's location cannot come
+#:   from a row. Removing that glob would leak an untracked project's name into tickets,
+#:   journal events and handoffs — and would look like success.
 
-    Report-only by contract: adding a row is the owner's decision (a repo can be private,
-    someone else's, or a stale duplicate), so nothing here writes anything.
+def recheck_last_file() -> str:
+    """Machine-local reading written by `recheck_step` on each non-dry-run sweep."""
+    return paths.state_file("recheck-last.json")
+
+
+def _bootcheck_jobs_summary(role: str) -> Dict[str, Any]:
+    """Summarize `bootcheck.check_jobs(role, False)` for the sweep recheck reading."""
+    try:
+        import bootcheck
+        rows = bootcheck.check_jobs(role, False)
+        ok_n = sum(1 for v, _, _ in rows if v == bootcheck.OK)
+        warn_n = sum(1 for v, _, _ in rows if v == bootcheck.WARN)
+        fail_labels = [name for v, name, _ in rows if v == bootcheck.FAIL]
+        return {
+            "role": role,
+            "checked": len(rows),
+            "ok": ok_n,
+            "warn": warn_n,
+            "fail": len(fail_labels),
+            "failed_labels": fail_labels,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"role": role, "error": str(exc)}
+
+
+def recheck_step(dry_run: bool = False, now: Optional[float] = None, role: str = "",
+                 include_bootcheck: Optional[bool] = None) -> Dict[str, Any]:
+    """Re-verify every `done` ticket's `live:` promise and record a fresh reading file.
+
+    Runs read-only (`push=False, dry_run=True`) during `--dry-run`; reopens dead promises in
+    place during a live sweep and writes `paths.state_file("recheck-last.json")` atomically.
+    Never raises on a missing ticket-homes table so a fixture sweep stays clean.
     """
-    rows = registry.entries()
-    by_real = set(os.path.realpath(entry.path) for entry in rows)
-    remotes = skillclone.read_remotes()
-    found = []
-    for path, origin in skillclone.checkouts(root):
-        if os.path.realpath(path) in by_real:
-            continue
-        twins = [name for name, url in sorted(remotes.items())
-                 if origin and skillclone.same_remote(url, origin)]
-        if twins:
-            note = ("same origin as registered %s — a duplicate checkout, or that row's path "
-                    "here (add a Machine paths row)" % ", ".join(twins))
-        else:
-            note = "not in the registry"
-        found.append((path, origin, note))
-    return found
+    from lib import tickets
+    note = ""
+    try:
+        rep = tickets.recheck_all(push=not dry_run, dry_run=dry_run, now=now)
+    except tickets.Refused as exc:
+        rep = {"checked": 0, "live": 0, "reopened": 0, "once": 0, "dead": 0,
+               "errors": [], "items": []}
+        note = str(exc)
+
+    if include_bootcheck is None:
+        include_bootcheck = (not dry_run
+                             and os.path.realpath(paths.root()) == os.path.realpath(REAL_CHECKOUT))
+    boot_summary = _bootcheck_jobs_summary(role) if (include_bootcheck and role) else None
+
+    payload: Dict[str, Any] = {
+        "at": clock.now(),
+        "epoch": time.time() if now is None else float(now),
+        "dry_run": bool(dry_run),
+        "checked": int(rep["checked"]),  # type: ignore[arg-type]
+        "live": int(rep["live"]),  # type: ignore[arg-type]
+        "reopened": int(rep["reopened"]),  # type: ignore[arg-type]
+        "once": int(rep["once"]),  # type: ignore[arg-type]
+        "dead": int(rep["dead"]),  # type: ignore[arg-type]
+        "reopened_ids": [i["id"] for i in rep["items"]  # type: ignore[attr-defined]
+                         if i.get("action") == "reopened"],
+        "errors": list(rep.get("errors") or []),  # type: ignore[arg-type]
+    }
+    if note:
+        payload["note"] = note
+    if boot_summary is not None:
+        payload["bootcheck"] = boot_summary
+
+    if not dry_run:
+        target = recheck_last_file()
+        paths.ensure_dir(os.path.dirname(target))
+        tmp = target + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp, target)
+
+    return payload
 
 
 ACTIVE_WATCHDOG = None  # type: Optional[Watchdog]
@@ -2187,9 +2379,6 @@ def _main(argv=None):
     parser.add_argument("--only", action="append",
                        help="limit the sweep to this repo name; repeatable")
     parser.add_argument("--quiet", action="store_true", help="write files, print nothing")
-    parser.add_argument("--discover", action="store_true",
-                       help="report checkouts under the dev root that are not in the registry; "
-                            "changes nothing")
     parser.add_argument("--pause", nargs="+", metavar="[REPO] DURATION",
                        help="pause one repo (registry name or path; default cwd) for a "
                             "duration like 30m or 8h")
@@ -2203,14 +2392,6 @@ def _main(argv=None):
 
     if args.pause or args.resume is not None or args.paused:
         return pause_command(args)
-
-    if args.discover:
-        found = discover()
-        if not found:
-            print("every checkout under %s is in the registry" % skillclone.dev_root())
-        for path, origin, note in found:
-            print("  %-40s %-55s %s" % (path, origin or "(no origin)", note))
-        return 0
 
     # The machine-wide lock against Tender (lib/sweeplock.py; design 2026-10-25-remote-execution
     # §4). Taken BEFORE the board pull, so a Tender recipe repairing a checkout never has the
@@ -2280,6 +2461,22 @@ def _sweep(args):
         print("🛑 %s" % error, file=sys.stderr)
         return 2
 
+    # 🔴 DOES THIS MACHINE KNOW ITS PRIVATE DATA REPO? (owner, 2026-11-18, ticket
+    # `LODESTAR_DEMAND_PRIVATE_STORE_LOUDLY_OFFER_TO_MAKE_IT`.) The sweep is the one thing that
+    # runs on a machine nobody is sitting at, and it is what carries the private store between
+    # machines — so a sweep that cannot see one says so every hour, under --quiet too, in stderr
+    # where launchd's log keeps it. Silent when the store is present, which includes present and
+    # empty: `lib/privatestore.status` keeps those four answers apart, and nagging about a fresh
+    # install's empty store would teach a reader to ignore this. Never fatal and never a
+    # different exit code: the sweep's own job still gets done.
+    try:
+        from lib import privatestore
+        _store_complaint = privatestore.complaint(highlight=False)
+        if _store_complaint:
+            print(_store_complaint, file=sys.stderr, flush=True)
+    except Exception as error:  # noqa: BLE001 - a broken check reports, never crashes the sweep
+        print("private store check: step failed, ignored: %s" % error, file=sys.stderr)
+
     # On a machine where `lsof` cannot see every process that might hold a lock (WSL, whose
     # repos sit on the Windows drive), a stale-looking lock is flagged, never deleted.
     gitutil.ALLOW_LOCK_REMOVAL = machine.lock_policy() != machine.LOCKS_FLAG
@@ -2338,7 +2535,10 @@ def _sweep(args):
                 # An adoption rewrote a path in the registry; sweep the adopted checkout now.
                 entries = load_entries()
         except Exception as error:
-            results.append(Result("clones", skillclone.dev_root(), FLAGGED,
+            # No scan ran, so there are no roots to name: the location is the registry
+            # itself, not a directory. `skillclone.dev_root()` stood here until the
+            # dev-root retirement (2026-11-18) and now does not exist.
+            results.append(Result("clones", "sync/registry.md", FLAGGED,
                                   "unexpected error: %s" % error, []))
 
     # 🔴 BEFORE sweep(), deliberately: a conversation record is classified sweepable, so one
@@ -2366,12 +2566,33 @@ def _sweep(args):
         except Exception as error:
             results.append(Result("sense-files", _mail_dir(), FLAGGED,
                                   "unexpected error: %s" % error, []))
+        try:
+            if (not args.dry_run and calroute.collects_here()
+                    and os.path.realpath(paths.root()) == os.path.realpath(REAL_CHECKOUT)):
+                prep = meeting_prep.sweep_step(dry_run=args.dry_run, hours=24, use_model=False)
+                if prep is not None:
+                    results.append(Result("meeting-prep", prep["out_dir"],
+                                          SYNCED if prep["ok"] else FLAGGED, prep["detail"], []))
+        except Exception as error:
+            results.append(Result("meeting-prep", "(agent storage)", FLAGGED,
+                                  "unexpected error: %s" % error, []))
     try:
         conversations_result = conversations_step(entries, args.dry_run)
         if conversations_result is not None:
             results.append(conversations_result)
     except Exception as error:
         results.append(Result("conversations", paths.root(), FLAGGED,
+                              "unexpected error: %s" % error, []))
+
+    # Not gated on `--only`, unlike the clone/lifecycle/mail/calendar steps above: it reports
+    # on agent storage, not on any one registered repo, so narrowing `--only` to a repo name
+    # has no bearing on whether it should run.
+    try:
+        retired_result = retired_trees_step(args.dry_run)
+        if retired_result is not None:
+            results.append(retired_result)
+    except Exception as error:
+        results.append(Result("retired-trees", "(agent storage)", FLAGGED,
                               "unexpected error: %s" % error, []))
 
     # One `now` for the whole sweep, so tiering and fetch ages are judged against a single
@@ -2417,6 +2638,24 @@ def _sweep(args):
     except Exception as error:  # noqa: BLE001
         print("tender harvest: step failed, ignored: %s" % error, file=sys.stderr)
 
+    # Live-promise recheck: runs under the already-installed hourly sweep and writes a fresh
+    # machine-local reading to `recheck-last.json` so `--live` checks can verify recheck itself.
+    if not args.only:
+        try:
+            recheck_payload = recheck_step(dry_run=args.dry_run, now=now, role=our_role)
+            if not args.quiet or recheck_payload.get("reopened") or (
+                    (recheck_payload.get("bootcheck") or {}).get("fail")):
+                recheck_msg = ("recheck: %d checked, %d live, %d reopened, %d once"
+                               % (recheck_payload["checked"], recheck_payload["live"],
+                                  recheck_payload["reopened"], recheck_payload["once"]))
+                bc = recheck_payload.get("bootcheck")
+                if isinstance(bc, dict) and bc.get("fail"):
+                    recheck_msg += "; bootcheck: %d FAIL (%s)" % (
+                        bc["fail"], ", ".join(bc.get("failed_labels") or []))
+                print(recheck_msg)
+        except Exception as error:  # noqa: BLE001
+            print("recheck: step failed, ignored: %s" % error, file=sys.stderr)
+
     # Repo mirrors (design 2026-10-19), AFTER the per-repo loop so they never block an origin
     # fetch/rebase/push and never alter a repo's outcome. Guarded like every other step.
     try:
@@ -2432,13 +2671,20 @@ def _sweep(args):
     # reflected here rather than judged against a cache one sweep stale. REPORT-ONLY: see the
     # comment in `report()` for the phase that will make this refuse anything.
     try:
-        behind, diverged = freshness.observed(paths.root())
+        behind, diverged = freshness.observed(paths.data_root())
         freshness_verdict = freshness.gate(now, last_fetch_of(fetch_state, "Lodestar"),
                                           behind, diverged)
     except Exception as error:  # a broken check must report, never crash the sweep
         freshness_verdict = freshness.Verdict(False, "freshness check failed: %s" % error)
 
-    push_mismatches = push_url_mismatches(entries)
+    # Guarded like every neighboring reporter: a crash here must never abort the sweep before
+    # save_fetch_state() and heartbeat.emit().
+    push_mismatches_error = None  # type: Optional[str]
+    try:
+        push_mismatches = push_url_mismatches(entries)
+    except Exception as error:  # a broken reporter must report, never crash the sweep
+        push_mismatches = []
+        push_mismatches_error = "push/fetch mismatch check failed, checked nothing: %s" % error
 
     # The registry's declared `Remote` against what each checkout here really points at. Same
     # discipline as every other reporter in this sweep: it must never take the sweep down, and
@@ -2458,10 +2704,22 @@ def _sweep(args):
     # the same discipline as the freshness check above.
     # Same discipline as the two checks above: a broken reporter must never take the sweep
     # down, and `enroll.read_stamp` is a git call per repo on a possibly slow drive.
+    # 🔴 Three outcomes, three values. `([], [], {})` says "looked, nothing enrolled and no
+    # conflict" — a clean bill of health, and the wrong thing to say when the check never ran.
+    # `None` is "could not look": `report()` omits the section rather than printing an
+    # all-clear, and the cause is named in a flagged row so the failure is not silent.
+    enrollment_fault = None  # type: Optional[str]
     try:
         enrollment = enrollment_state(entries)
-    except Exception:
-        enrollment = ([], [], {})
+    except skillclone.InventoryUnmeasured as error:
+        enrollment = None
+        enrollment_fault = ("enrollment UNMEASURED — the checkout inventory could not be "
+                            "built: %s" % error)
+    except Exception as error:
+        enrollment = None
+        enrollment_fault = "enrollment UNMEASURED — the check raised: %s" % error
+    if enrollment_fault is not None:
+        results.append(Result("enrollment", paths.root(), FLAGGED, enrollment_fault, []))
 
     try:
         desired_state_faults = validate.faults()
@@ -2503,7 +2761,8 @@ def _sweep(args):
                   registry.excluded(role=our_role, key=machine.key()),
                   registry.elsewhere(role=our_role, key=machine.key()),
                   freshness_verdict, push_mismatches, desired_state_faults,
-                  enrollment, remote_audit, mirror_outcomes, stranded)
+                  enrollment, remote_audit, mirror_outcomes, stranded,
+                  push_mismatches_error=push_mismatches_error)
     with open(paths.sync_report_file(), "w", encoding="utf-8") as handle:
         handle.write(text)
     status = write_status(results, our_role, args.dry_run, freshness_verdict, push_mismatches,
@@ -2559,7 +2818,7 @@ def _sweep(args):
         # makes the condition impossible to miss.
         print("%s sweep as %s — %d repo(s), %d flagged%s"
               % (time.strftime("%Y-%m-%dT%H:%M:%S%z"), our_role, len(results), flagged,
-                 board_note(gitutil.ahead_behind(paths.root()))),
+                 board_note(gitutil.ahead_behind(paths.data_root()))),
               flush=True)
         if contended:
             print("  🔓 %d repo(s) hit git lock contention" % contended)

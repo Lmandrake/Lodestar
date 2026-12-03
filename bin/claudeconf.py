@@ -32,6 +32,7 @@ manual.
 import argparse
 import filecmp
 import glob
+import hashlib
 import json
 import os
 import re
@@ -86,7 +87,7 @@ SNAPSHOT_FILES = ("settings.json", "statusline.sh")
 
 
 def global_dir():
-    return os.path.join(paths.root(), "claude", "global")
+    return os.path.join(paths.claude_dir(), "global")
 
 
 def snapshot_dir():
@@ -99,7 +100,7 @@ def snapshot_dir():
     state in a shared committed file. The reasoning was already written down for SYNC.md and
     simply not applied here.
     """
-    return os.path.join(paths.root(), "claude", "snapshot", machine.key())
+    return os.path.join(paths.claude_dir(), "snapshot", machine.key())
 
 
 def memory_snapshot_dir():
@@ -660,6 +661,7 @@ def cmd_preview(args):
     key = (args.machine or machine.key()).lower()
     live_path = os.path.expanduser(args.live) if args.live else LIVE_CLAUDE_MD
     rendered, report, placeholder = preview(key, live_path, root=args.root)
+    out = None
     if args.out:
         out = os.path.abspath(os.path.expanduser(args.out))
         if os.path.realpath(out) == os.path.realpath(LIVE_CLAUDE_MD):
@@ -670,7 +672,7 @@ def cmd_preview(args):
                           "sections": report}, indent=2))
     else:
         print(format_preview(key, report, placeholder, live_path))
-        if args.out:
+        if out:
             print("rendered text -> %s" % out)
     return 1 if any(entry["status"] == LOST for entry in report) else 0
 
@@ -754,13 +756,59 @@ def cmd_render(args):
     if args.stdout:
         sys.stdout.write(text)
         return 0
+    # 🔴 A FRESH MAC HAS NO `~/.claude`, AND UNTIL 2026-11-18 THAT ENDED THE INSTALL IN A
+    # TRACEBACK. `bin/install_sync_agent.sh` calls `claudeconf.py render` at its fourth step, so
+    # on a machine that has not yet run Claude Code the open below raised
+    # `FileNotFoundError: ... '<home>/.claude/CLAUDE.md.tmp'` -- five frames of Python where every
+    # other refusal in that installer is a sentence naming what to do (measured in a second
+    # person's clone with a fresh HOME, 2026-11-18). Creating the directory is not a guess: it is
+    # this command's own write target, named by `CLAUDE_HOME`, and `claudeconf snapshot` already
+    # creates directories it owns. `exist_ok=True` keeps the normal case a no-op.
+    os.makedirs(os.path.dirname(LIVE_CLAUDE_MD), exist_ok=True)
     tmp = LIVE_CLAUDE_MD + ".tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
         handle.write(text)
     os.replace(tmp, LIVE_CLAUDE_MD)
+    # I1 allows advancing provenance here: we rendered. Without it a hand `render` followed by a
+    # source commit before the next sweep read as an external edit (live != provenance), so the
+    # sweep captured our own render and stopped converging (the home machine, 10 h behind, 2026-11-27).
+    # Commit ONLY that one provenance path by pathspec so a hand render never leaves
+    # claude/snapshot/<key>/CLAUDE.md dirty and blocking the next `git pull --rebase`.
+    prov = provenance_path()
+    _write(prov, text)
+    _commit_provenance(prov)
     print("wrote %s (%d sections, %d bytes)"
           % (LIVE_CLAUDE_MD, 1 + len(selected_sections()), len(text.encode("utf-8"))))
     return 0
+
+
+def _commit_provenance(prov_path):
+    """Commit ONLY `prov_path` by pathspec when it lives in a clean-state git checkout and changed.
+
+    Leaves every other staged or unstaged path in the working tree untouched, and is a no-op
+    when `paths.data_root()` is not a git repo, is mid-merge/rebase, or `prov_path` already matches HEAD.
+    """
+    repo = paths.data_root()
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return False
+    abs_repo = os.path.abspath(repo)
+    abs_prov = os.path.abspath(prov_path)
+    try:
+        if os.path.commonpath([abs_repo, abs_prov]) != abs_repo:
+            return False
+    except ValueError:
+        return False
+    rel = os.path.relpath(abs_prov, abs_repo).replace(os.sep, "/")
+    from lib import gitutil
+    if gitutil.state(repo) not in (gitutil.OK, gitutil.DIRTY_INDEX):
+        return False
+    if rel not in gitutil.changed_paths(repo):
+        return False
+    if gitutil.add_paths(repo, [rel]).code != 0:
+        return False
+    done = gitutil.commit(repo, "chore(snapshot): %s CLAUDE.md provenance" % machine.key(),
+                          paths=[rel], author=gitutil.SWEEP_AUTHOR)
+    return done.code == 0
 
 
 def claudemd_drift():
@@ -813,6 +861,48 @@ def _copy_memory(src, dst):
     return True
 
 
+MEMORY_PROJECT_NAME_FILE = ".project-name"
+
+
+def memory_snapshot_names(projects):
+    """Map each live Claude project directory name to a case-safe snapshot directory name.
+
+    On case-insensitive filesystems (NTFS/drvfs on Windows/WSL, APFS on macOS), two project dirs
+    differing only in case (e.g. `-work-ProjectA` and `-work-projecta`)
+    fold into the same snapshot folder, overwriting MEMORY.md and leaving `check` permanently
+    stale. When a casefold collision exists, suffix each colliding member with `--<8-hex-sha256>`
+    of its exact name; non-colliding projects keep their exact name unchanged.
+    """
+    by_fold = {}
+    for project in projects:
+        by_fold.setdefault(project.casefold(), []).append(project)
+    mapping = {}
+    for group in by_fold.values():
+        unique = sorted(set(group))
+        if len(unique) == 1:
+            mapping[unique[0]] = unique[0]
+        else:
+            for project in unique:
+                digest = hashlib.sha256(project.encode("utf-8")).hexdigest()[:8]
+                mapping[project] = "%s--%s" % (project, digest)
+    return mapping
+
+
+def _live_memory_entries():
+    """[(project, source_dir, md_entries)] for every non-empty, non-untracked project memory dir."""
+    from lib import untracked
+    out = []
+    for source in sorted(glob.glob(os.path.join(CLAUDE_HOME, "projects", "*", "memory"))):
+        entries = sorted(glob.glob(os.path.join(source, "*.md")))
+        if not entries:
+            continue  # about half of the project memory dirs are empty; do not create noise
+        project = os.path.basename(os.path.dirname(source))
+        if untracked.is_untracked_path(project):
+            continue  # an untracked project's memory never enters a Lodestar snapshot
+        out.append((project, source, entries))
+    return out
+
+
 def snapshot_all():
     """Copy settings.json, statusline.sh, and auto-memory into the repo.
 
@@ -835,16 +925,14 @@ def snapshot_all():
     projects = 0
     if memory_root is None:
         return copied, -1, 0  # -1: withheld, not "none"; see memory_snapshot_dir
-    for source in sorted(glob.glob(os.path.join(CLAUDE_HOME, "projects", "*", "memory"))):
-        entries = sorted(glob.glob(os.path.join(source, "*.md")))
-        if not entries:
-            continue  # about half of the project memory dirs are empty; do not create noise
-        project = os.path.basename(os.path.dirname(source))
-        from lib import untracked
-        if untracked.is_untracked_path(project):
-            continue  # an untracked project's memory never enters a Lodestar snapshot
-        destination = os.path.join(memory_root, project)
+    live_items = _live_memory_entries()
+    snap_names = memory_snapshot_names([project for project, _, _ in live_items])
+    for project, _, entries in live_items:
+        snap_name = snap_names[project]
+        destination = os.path.join(memory_root, snap_name)
         os.makedirs(destination, exist_ok=True)
+        if snap_name != project:
+            _write(os.path.join(destination, MEMORY_PROJECT_NAME_FILE), project + "\n")
         for entry in entries:
             target_file = os.path.join(destination, os.path.basename(entry))
             if _copy_memory(entry, target_file):
@@ -883,25 +971,25 @@ def cmd_check(args):
         elif not filecmp.cmp(live_path, saved, shallow=False):
             problems.append("%s changed since the last snapshot" % name)
 
-    live_memory = sorted(glob.glob(os.path.join(CLAUDE_HOME, "projects", "*", "memory")))
+    live_items = _live_memory_entries()
     stale = 0
-    from lib import untracked
-    for source in live_memory:
-        project = os.path.basename(os.path.dirname(source))
-        if untracked.is_untracked_path(project):
-            continue
+    if live_items:
+        from lib import untracked
         root = memory_snapshot_dir()
         if root is None:
             problems.append("auto-memory snapshot withheld: work machine with no usable "
                             "the private store")
-            break
-        target = os.path.join(root, project)
-        for entry in sorted(glob.glob(os.path.join(source, "*.md"))):
-            saved = os.path.join(target, os.path.basename(entry))
-            if os.path.exists(saved) and untracked.is_untracked_text(open(entry, encoding="utf-8", errors="replace").read()):
-                continue  # snapshotted redacted on purpose (_copy_memory)
-            if not os.path.exists(saved) or not filecmp.cmp(entry, saved, shallow=False):
-                stale += 1
+        else:
+            snap_names = memory_snapshot_names([project for project, _, _ in live_items])
+            for project, _, entries in live_items:
+                target = os.path.join(root, snap_names[project])
+                for entry in entries:
+                    saved = os.path.join(target, os.path.basename(entry))
+                    if os.path.exists(saved) and untracked.is_untracked_text(
+                            open(entry, encoding="utf-8", errors="replace").read()):
+                        continue  # snapshotted redacted on purpose (_copy_memory)
+                    if not os.path.exists(saved) or not filecmp.cmp(entry, saved, shallow=False):
+                        stale += 1
     if stale:
         problems.append("%d auto-memory file(s) changed since the last snapshot" % stale)
 
@@ -1248,15 +1336,17 @@ def cmd_skills(args):
         ignores, ignore_faults = claudeskills.not_global()
         for fault in ignore_faults:
             print("⚠ %s" % fault)
+        # Every parent a registry row names, never one configured tree: `dev_root` is retired
+        # (owner, 2026-11-18) and a skill repo is wherever its project lives.
         loose, unused, suppressed = claudeskills.scan_unlisted(
-            os.path.expanduser("~/dev"), table, ignored=[p for p, _ in ignores])
+            paths.project_roots(), table, ignored=[p for p, _ in ignores])
         if suppressed:
             print("\n%d skill(s) suppressed by `## Not global`" % suppressed)
         for pattern in unused:
             print("  note: pattern `%s` matched nothing" % pattern)
         if loose:
-            print("\n%d skill(s) in ~/dev are not in the table — reported, never linked "
-                  "(project skills belong to their project):" % len(loose))
+            print("\n%d skill(s) under a project root are not in the table — reported, never "
+                  "linked (project skills belong to their project):" % len(loose))
             for path in loose[:12]:
                 print("  %s" % path.replace(os.path.expanduser("~"), "~", 1))
             if len(loose) > 12:
@@ -1416,7 +1506,10 @@ def cmd_restore_memory(args):
         raise SystemExit("no memory snapshot at %s" % source_root)
     restored = 0
     for project_dir in sorted(glob.glob(os.path.join(source_root, "*"))):
-        project = os.path.basename(project_dir)
+        if not os.path.isdir(project_dir):
+            continue
+        saved_name = _read(os.path.join(project_dir, MEMORY_PROJECT_NAME_FILE))
+        project = saved_name.strip() if saved_name and saved_name.strip() else os.path.basename(project_dir)
         destination = os.path.join(CLAUDE_HOME, "projects", project, "memory")
         os.makedirs(destination, exist_ok=True)
         for entry in sorted(glob.glob(os.path.join(project_dir, "*.md"))):

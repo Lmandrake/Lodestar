@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The Lodestar companion's collector (bin/companion.py collect): one long-lived loop writing
+  ~/dev/.lodestar/companion/now.json every 15 s (60 s on battery). Stdlib only, zero model calls,
+  no sockets, no TCC-protected reads. Install with bin/install_companion_agents.sh.
+  KeepAlive: the panel ghosts its face if this stops writing, so a crash is restarted (throttled).
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lodestar.companion.collect</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@PY@</string>
+        <string>@LODESTAR@/bin/companion.py</string>
+        <string>collect</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string>
+        <key>LODESTAR_RUNTIME</key>
+        <string>companion</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>StandardOutPath</key>
+    <string>@LOGS@/lodestar-companion-collect.log</string>
+    <key>StandardErrorPath</key>
+    <string>@LOGS@/lodestar-companion-collect.err</string>
+</dict>
+</plist>

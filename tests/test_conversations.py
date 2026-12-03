@@ -125,6 +125,21 @@ class TestNoClock(ConversationTest):
         self.assertFalse(changed_again, "a second write must be a no-op, or the sweep "
                                         "commits this file on every hourly pass for ever")
 
+    def test_a_sealed_record_is_never_re_rendered(self):
+        # A hand-redacted record must stay redacted: the sweep re-renders every transcript
+        # it can see, and an overwrite would restore the personal turns that were cut.
+        root = self.git_repo()
+        path = self.simple(root)
+        target, _ = conversations.write_record(root, path)
+        sealed = conversations.SEALED + "\n" + conversations.REDACTED_PERSONAL + "\n"
+        with io.open(target, "w", encoding="utf-8") as handle:
+            handle.write(sealed)
+        again, changed = conversations.write_record(root, path)
+        self.assertEqual(again, target)
+        self.assertFalse(changed)
+        with io.open(target, "r", encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), sealed)
+
     def test_an_undated_transcript_does_not_borrow_todays_date(self):
         root = self.git_repo()
         path = self.transcript([

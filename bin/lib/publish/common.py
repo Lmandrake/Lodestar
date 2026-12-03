@@ -30,7 +30,6 @@ def _dep():
 #: second person's published commits must carry HIS name and HIS noreply address (ticket
 #: LODESTAR_GENERALIZE_WHOLE_SYSTEM_FOR_ITS_SECOND_HUMAN). `deployscan` resolves the handle it
 #: hunts from `NOREPLY` below, so this is also the one place that definition lives.
-DEFAULT_SOURCES = _dep().dev_root_display()
 NOREPLY = _dep().github("noreply")
 PUBLIC_NAME = _dep().owner_name()
 _REPO_NAME = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
@@ -61,8 +60,32 @@ def private_dir(store: Optional[str] = None) -> str:
 
 
 def source_dir(repo: str) -> str:
-    base = os.path.expanduser(os.environ.get(SOURCES_ENV) or DEFAULT_SOURCES)
-    return os.path.join(base, check_repo_name(repo))
+    """Where `repo`'s own checkout is, from `sync/registry.md`'s row for it.
+
+    🔴 **The ROW, not a tree root joined to a name.** `dev_root` is retired (owner, 2026-11-18)
+    and a project is tracked wherever it lives, so `<root>/<repo>` is not where a repo is: it is
+    a guess that happens to be right for one layout. The registry already records each repo's
+    real path per machine, including a `Machine paths` override.
+
+    A repo with no row, or a row whose directory is absent, RAISES by name — never a path that
+    looks plausible and holds someone else's tree. `PUBLISH_SOURCE_ROOT` still overrides, as the
+    one-tree escape hatch a fixture uses.
+    """
+    name = check_repo_name(repo)
+    override = os.environ.get(SOURCES_ENV)
+    if override:
+        return os.path.join(os.path.expanduser(override), name)
+    try:
+        from lib import registry  # type: ignore
+    except ImportError:  # pragma: no cover - direct execution from bin/lib/publish
+        from ... import registry  # type: ignore
+    for entry in registry.entries():
+        if entry.name.lower() == name.lower():
+            return os.path.expanduser(entry.path)
+    raise PublishError(
+        "no sync/registry.md row names %s, so its checkout's location is unknown. Add the row "
+        "(a project is tracked wherever it lives; there is no tree root to guess from), or set "
+        "%s to the directory holding it." % (name, SOURCES_ENV))
 
 
 def work_dir(repo: str) -> str:

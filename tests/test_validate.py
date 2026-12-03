@@ -14,6 +14,7 @@ import unittest
 
 from lib import plans as plans_lib, validate
 from tests import needs_private, real_home_key, real_key  # noqa: E402
+from tests import deployment_tests
 
 REGISTRY_HEADER = "| Name | Path | Branch | Send | Receive | Machines | Id | Former | Remote | State |"
 REGISTRY_SEP = "|------|------|--------|------|---------|----------|----|--------|--------|-------|"
@@ -467,12 +468,14 @@ class RegistryMachineVocabularyTest(unittest.TestCase):
             "the real sync/registry.md must not report unknown machine tokens; got: %s"
             % [(f.subject, f.detail) for f in offenders])
 
+    @deployment_tests.this_fleet_role('desktop')
     def test_a_role_token_is_accepted(self):
         tokens = validate._registry_machine_tokens(None)
         self.assertIn("desktop", tokens)
         self.assertIn("laptop", tokens)
         self.assertIn("home", tokens)
 
+    @deployment_tests.this_fleet_role('desktop')
     def test_a_machine_key_is_also_accepted(self):
         # on_machine matches role OR key, so both must validate.
         tokens = validate._registry_machine_tokens(None)
